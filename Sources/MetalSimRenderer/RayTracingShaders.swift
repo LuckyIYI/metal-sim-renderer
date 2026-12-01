@@ -80,7 +80,7 @@ kernel void rt_deform(device RTVertex* output [[buffer(0)]], device const uint* 
 // near-zero hit distances even for rays leaving their plane on Metal hardware.
 inline float rtGroundDistance(ray r, constant Uniforms& U) {
     if (U.rayScene.x==0 || abs(r.direction.z)<1e-12) return -1;
-    float t = (0.005-r.origin.z)/r.direction.z;
+    float t = (0.0-r.origin.z)/r.direction.z;
     float2 p = r.origin.xy+r.direction.xy*t;
     return t>=r.min_distance && t<=r.max_distance && all(abs(p)<=4000) ? t : -1;
 }

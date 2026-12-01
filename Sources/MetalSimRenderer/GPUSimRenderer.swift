@@ -1332,7 +1332,7 @@ vertex FloorOut floor_vertex(uint vid [[vertex_id]],
         float2 origin = ring == 3 && outer ? float2(0) : center;
         point = origin + corners[edge] * radii[ring - uint(!outer)];
     }
-    float3 p = float3(clamp(point, -4000.0, 4000.0), 0.005);
+    float3 p = float3(clamp(point, -4000.0, 4000.0), 0.0);
     FloorOut o;
     o.position = U.viewProj * float4(p, 1);
     o.world = p;
