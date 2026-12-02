@@ -668,6 +668,10 @@ struct VOut {
 
 #define HORIZON_LIN float3(0.78, 0.81, 0.85)
 #define SUN_COL (float3(1.0, 0.95, 0.86) * 3.4 * U.rayScene.z)
+// Fast raster: the least direct light an occluded receiver keeps. It stands in
+// for the bounce light Fast does not transport, so every Fast occlusion term
+// (shadow map and screen-space contact rays) bottoms out at the same value.
+#define FAST_SHADOW_FLOOR 0.16
 #define SKY_IRR (float3(0.30, 0.33, 0.38) * exp2(U.rayScene.y))
 #define GND_IRR (float3(0.20, 0.185, 0.17) * exp2(U.rayScene.y))
 
@@ -786,7 +790,7 @@ inline float shadowVisibility(float3 world, float3 normal,
     }
     // A small floor keeps shaded faces readable without washing out the
     // articulated silhouette. Indirect light remains governed by GTAO below.
-    return mix(0.16, 1.0, visible / 9.0);
+    return mix(FAST_SHADOW_FLOOR, 1.0, visible / 9.0);
 }
 
 // ---------------------------------------------------------------------------

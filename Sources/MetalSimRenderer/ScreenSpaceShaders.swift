@@ -401,7 +401,13 @@ fragment float4 contact_fragment(FSOut in [[stage_in]], constant Uniforms& U [[b
             visibility = min(visibility, 1.0 - confidence);
         }
     }
-    return float4(visibility);
+    // Shading takes min(shadow map, this). The shadow map never drops below
+    // FAST_SHADOW_FLOOR, so an unfloored hit inside a cast shadow darkened it
+    // further. Hits from an occluder thicker than the depth slab land only
+    // where a step falls inside that slab: thin lines that sharpen with
+    // resolution. With the same floor, a hit can only add a shadow where the
+    // shadow map missed one, never deepen one it already has.
+    return float4(mix(FAST_SHADOW_FLOOR, 1.0, visibility));
 }
 
 kernel void screen_depth_copy(depth2d<float, access::read> source [[texture(0)]],
