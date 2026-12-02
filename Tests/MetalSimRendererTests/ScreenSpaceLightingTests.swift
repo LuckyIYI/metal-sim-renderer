@@ -286,6 +286,9 @@ final class ScreenSpaceLightingTests: XCTestCase {
         let blocked = try render(f, harness: h).0
         let shadowCount = blocked.filter { $0 < 0.5 }.count
         XCTAssertGreaterThan(shadowCount, 15, "visible short-range blocker must cast a contact shadow")
+        // Shading takes min(shadow map, contact): a contact hit must stop at the shadow map's
+        // floor, or it deepens shadows the shadow map already casts (thin lines inside them).
+        XCTAssertEqual(try XCTUnwrap(blocked.min()), 0.16, accuracy: 1.0 / 255, "contact shadow keeps the Fast shadow floor")
         f.boxMin.w = 0
         let open = try render(f, harness: h).0
         XCTAssertEqual(open.min(), 1, "removed blockers must not leave temporal trails")
