@@ -351,9 +351,13 @@ fragment SurfaceOut surface_fragment(VOut in [[stage_in]], constant MaterialReso
     return o;
 }
 fragment SurfaceOut soft_surface_fragment(VOut in [[stage_in]], constant Uniforms& U [[buffer(1)]]) {
-    float3 n = normalize(in.normal);
-    if (in.flatShade > 0.5) n = normalize(cross(dfdx(in.world), dfdy(in.world)));
-    if (dot(n, U.eye.xyz - in.world) < 0.0) n = -n;
+    float3 n;
+    if (in.flatShade > 0.5) {
+        n = normalize(cross(dfdx(in.world), dfdy(in.world)));
+        if (dot(n, U.eye.xyz - in.world) < 0.0) n = -n;
+    } else {
+        n = orientDoubleSidedNormal(in.normal, in.world, U.eye.xyz);
+    }
     SurfaceOut o;
     o.normal = float4(n, 0.72);
     o.material = float4(0); o.anisotropy = float4(0);

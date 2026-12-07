@@ -775,6 +775,7 @@ inline float shadowVisibility(float3 world, float3 normal,
             / determinant;
     }
     float2 texel = 1.0 / float2(shadowTex.get_width(), shadowTex.get_height());
+    float maxPlaneOffset = (U.shadowParams.x + U.shadowParams.y * 2.0) * 4.0;
     constexpr sampler shadowSampler(coord::normalized, filter::linear,
                                     address::clamp_to_edge,
                                     compare_func::less_equal);
@@ -782,8 +783,9 @@ inline float shadowVisibility(float3 world, float3 normal,
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             float2 tapOffset = float2(float(x), float(y)) * texel;
-            float tapReceiverDepth = receiverDepth
-                + dot(receiverDepthGradient, tapOffset);
+            float planeOffset = clamp(dot(receiverDepthGradient, tapOffset),
+                                      -maxPlaneOffset, maxPlaneOffset);
+            float tapReceiverDepth = receiverDepth + planeOffset;
             visible += shadowTex.sample_compare(
                 shadowSampler, uv + tapOffset, tapReceiverDepth);
         }
@@ -1206,6 +1208,27 @@ fragment void gtao_back_depth_fragment(VOut in [[stage_in]],
     if (dot(plane, in.normal) * dot(plane, U.eye.xyz - in.world) >= 0.0) discard_fragment();
 }
 
+// Orient a double-sided smooth normal using the geometric triangle plane rather
+// than dot(n, V) alone: on curved front-facing silhouettes, smooth vertex normals
+// can lean slightly past 90° from V without being back-facing. Flipping them to
+// -n turns them upside down into the ground (black silhouette notches).
+inline float3 orientDoubleSidedNormal(float3 smoothN, float3 worldPos, float3 eyePos) {
+    float3 n = normalize(smoothN);
+    float3 V = normalize(eyePos - worldPos);
+    float3 plane = cross(dfdx(worldPos), dfdy(worldPos));
+    float planeLen2 = dot(plane, plane);
+    if (planeLen2 > 1e-12) {
+        if (dot(plane, n) * dot(plane, V) < 0.0) n = -n;
+    } else if (dot(n, V) < 0.0) {
+        n = -n;
+    }
+    float ndv = dot(n, V);
+    if (ndv < 0.02) {
+        n = normalize(n + V * (0.02 - ndv));
+    }
+    return n;
+}
+
 // Thin sheets are double-sided: shade with the normal facing the viewer.
 fragment float4 soft_fragment(VOut in [[stage_in]],
                               constant Uniforms& U [[buffer(1)]],
@@ -1215,15 +1238,16 @@ fragment float4 soft_fragment(VOut in [[stage_in]],
                                depth2d<float> screenDepthTexture [[texture(4)]],
                                texture2d<float> diffuse [[texture(6)]], texture2d<float> areaDirect [[texture(7)]], constant MaterialResources& materials [[buffer(10)]], texture3d<float> displayLUT [[texture(8)]])
 {
-    float3 n = normalize(in.normal);
+    float3 V = normalize(U.eye.xyz - in.world);
+    float3 n;
     if (in.flatShade > 0.5) {
         // sharp-edged soft solids (tet boundaries): per-pixel face normal
         n = normalize(cross(dfdx(in.world), dfdy(in.world)));
         // derivative orientation depends on winding in screen space
-        n = dot(n, U.eye.xyz - in.world) < 0.0 ? -n : n;
+        n = dot(n, V) < 0.0 ? -n : n;
+    } else {
+        n = orientDoubleSidedNormal(in.normal, in.world, U.eye.xyz);
     }
-    float3 V = normalize(U.eye.xyz - in.world);
-    if (dot(n, V) < 0.0) n = -n;
     float2 visibility = U.rayTracing.z > 0 ? float2(1) : surfaceVisibility(in.position.xy/U.screen.xy,in.world,n,U,aoTex,screenDepthTexture,screenNormal);
     float ao = visibility.r;
     float shadow = U.rayTracing.x > 0 ? visibility.g : min(shadowVisibility(in.world,n,U,shadowTex),visibility.g);
@@ -1272,13 +1296,13 @@ vertex VOut soft_vertex_front(uint vid [[vertex_id]],
 fragment PreOut soft_prepass_fragment(VOut in [[stage_in]],
                                       constant Uniforms& U [[buffer(1)]])
 {
-    float3 n = normalize(in.normal);
+    float3 n;
     if (in.flatShade > 0.5) {
         n = normalize(cross(dfdx(in.world), dfdy(in.world)));
         n = dot(n, U.eye.xyz - in.world) < 0.0 ? -n : n;
+    } else {
+        n = orientDoubleSidedNormal(in.normal, in.world, U.eye.xyz);
     }
-    float3 V = normalize(U.eye.xyz - in.world);
-    if (dot(n, V) < 0.0) n = -n;           // AO sees the visible side
     PreOut o;
     o.norm = float4(n, 0.72);
     return o;
