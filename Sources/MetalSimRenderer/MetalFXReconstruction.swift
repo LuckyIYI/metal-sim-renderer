@@ -185,19 +185,21 @@ final class MetalFXReconstruction {
 let reconstructionShaderSource = """
 struct ReconstructionUniforms { float4x4 current; float4x4 previous; float4 size; };
 struct ReconstructionOut {
-    float2 motion [[color(0)]];
+    float4 motion [[color(0)]];   // xy: pixels; z: view depth change, for OIDN 3 only
     float4 normal [[color(1)]];
     float4 diffuse [[color(2)]];
     float4 specular [[color(3)]];
     float roughness [[color(4)]];
     float4 material [[color(5)]];
+    float linearDepth [[color(6)]]; // for OIDN 3 only
 };
 inline ReconstructionOut reconstructionGuides(float3 world, float3 previous, float3 n, float3 albedo,
                                               float roughness, float metal, float3 view, constant ReconstructionUniforms& R) {
     float4 c = R.current * float4(world, 1);
     float4 p = R.previous * float4(previous, 1);
     ReconstructionOut o;
-    o.motion = p.w > 1e-5 && c.w > 1e-5 ? (p.xy / p.w - c.xy / c.w) * R.size.xy * float2(0.5, -0.5) : float2(0);
+    o.motion = p.w > 1e-5 && c.w > 1e-5 ? float4((p.xy / p.w - c.xy / c.w) * R.size.xy * float2(0.5, -0.5), p.w - c.w, 0) : float4(0);
+    o.linearDepth = c.w;
     o.normal = float4(normalize(n), roughness);
     o.material = float4(albedo, metal);
     o.diffuse = float4(albedo * (1.0-metal), 1);
