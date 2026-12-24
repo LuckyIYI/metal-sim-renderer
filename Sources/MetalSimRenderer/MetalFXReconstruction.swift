@@ -78,6 +78,7 @@ final class MetalFXReconstruction {
                 ? try texture(.r16Float, scaler.specularHitDistanceTextureUsage.union(.shaderWrite), "MetalFX specular hit distance") : nil
             scaler.specularHitDistanceTexture = specularHitDistance
             scaler.roughnessTexture = roughness; scaler.outputTexture = output
+            scaler.isDepthReversed = false // 1 is far here; MetalFX assumes the opposite
             scaler.motionVectorScaleX = 1; scaler.motionVectorScaleY = 1
             scaler.preExposure = 1
             encodeScaler = { command, color, jitter, reset, view, projection in
@@ -102,6 +103,7 @@ final class MetalFXReconstruction {
             roughness = try texture(.r16Float, [], "Reconstruction roughness")
             output = try texture(.rgba16Float, scaler.outputTextureUsage, "MetalFX reconstructed HDR", output: true)
             scaler.depthTexture = depth; scaler.motionTexture = motion; scaler.outputTexture = output
+            scaler.isDepthReversed = false // 1 is far here; MetalFX assumes the opposite
             scaler.motionVectorScaleX = 1; scaler.motionVectorScaleY = 1; scaler.preExposure = 1
             encodeScaler = { command, color, jitter, reset, view, projection in
                 scaler.colorTexture = color; scaler.jitterOffsetX = jitter.x; scaler.jitterOffsetY = jitter.y
