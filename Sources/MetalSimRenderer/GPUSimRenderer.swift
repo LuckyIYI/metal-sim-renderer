@@ -61,6 +61,10 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     /// Denoiser used by HQ. A change restarts the temporal history, and the first
     /// frame with OIDN 3 blocks while it loads its shaders and weights.
     public var denoiser: GPUSimDenoiser = .metalFX
+    /// Resolution at which OIDN 3 runs, relative to the output and clamped to
+    /// 0.5...1, but never below the traced resolution. Its cost follows the
+    /// number of pixels. Surface color always has the full resolution.
+    public var oidn3Scale: Float = 1
     /// Up to eight finite emitters. Excess entries fail validation rather than disappearing.
     public var areaLights: [GPUSimAreaLight] = []
     /// Directional-light radiance multiplier. Zero allows environment-only lighting.
@@ -120,6 +124,7 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     var linearHistoryOptions: Self {
         var result = self
         result.displayExposure = 0
+        result.oidn3Scale = 1 // a network of another size starts without history anyway
         result.minimumFrameDuration = nil
         result.showConvexCollisionGeometry = false
         result.convexCollisionWireframe = false
@@ -166,6 +171,7 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
         }
         if usesRayTracing && !supportsHQ { result.lightingMode = .lightweight }
         if !supportsOIDN3 { result.denoiser = .metalFX }
+        result.oidn3Scale = result.usesOIDN3 && oidn3Scale.isFinite ? max(0.5, min(1, oidn3Scale)) : 1
         if result.usesRayTracing {
             result.ambientOcclusion = false
             result.contactShadows = false
@@ -1589,6 +1595,7 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
     public private(set) var activeDenoiser: GPUSimDenoiser?
     private var metalFX: MetalFXReconstruction?
     private var oidn3Program: OIDN3Program?
+    private var oidn3ExceedsMemory = false
     private(set) var oidn3: OIDN3Reconstruction?
     private var oidn3Pipelines: (guides: [ObjectIdentifier: MTLRenderPipelineState], material: [ObjectIdentifier: MTLRenderPipelineState])?
     var hasLoadedOIDN3: Bool { oidn3Program != nil || oidn3 != nil || oidn3Pipelines != nil }
@@ -2320,7 +2327,8 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
     }
 
     /// True on an M5-class GPU (Apple family 10 with Metal 4) under macOS 26 or
-    /// iOS 26 that also supports HQ. Elsewhere HQ uses MetalFX.
+    /// iOS 26 that also supports HQ. Elsewhere HQ uses MetalFX. Under Metal's
+    /// shader validation HQ uses MetalFX even so; see ``activeDenoiser``.
     public static func supportsOIDN3(device: MTLDevice) -> Bool {
         supportsHQ(device: device) && OIDN3Program.supports(device: device)
     }
@@ -2341,11 +2349,22 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
             }
             oidn3Pipelines = (try pipelines(OIDN3Reconstruction.guideFormats), try pipelines(OIDN3Reconstruction.materialFormats))
         }
-        if oidn3Program == nil { oidn3Program = try OIDN3Program(device: device) }
-        if oidn3?.inputSize != input.size || oidn3?.outputSize != input.outputSize {
+        let networkSize = OIDN3Reconstruction.networkSize(input: input.size, output: input.outputSize, scale: options.oidn3Scale)
+        if oidn3?.inputSize != input.size || oidn3?.outputSize != input.outputSize || oidn3?.networkSize != networkSize {
             oidn3 = nil // frees the old memory first
-            oidn3 = try OIDN3Reconstruction(program: oidn3Program!, device: device, inputSize: input.size, outputSize: input.outputSize)
+            oidn3 = try OIDN3Reconstruction(program: oidn3Program!, device: device, inputSize: input.size,
+                                            outputSize: input.outputSize, networkSize: networkSize)
         }
+    }
+
+    /// Shaders and weights. False if the kernels need more threadgroup memory
+    /// than the GPU has, as they do under Metal's shader validation.
+    private func loadOIDN3() throws -> Bool {
+        if oidn3Program == nil, !oidn3ExceedsMemory {
+            do { oidn3Program = try OIDN3Program(device: device) }
+            catch OIDN3Reconstruction.Failure.threadgroupMemory { oidn3ExceedsMemory = true }
+        }
+        return !oidn3ExceedsMemory
     }
 
     nonisolated static func reconstructionVertexName(for prepassVertex: String) -> String {
@@ -2386,8 +2405,10 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
         do { try activeOptions.validateLighting() }
         catch { reportFailure("Scene exceeds the supported limit of \(GPUSimAreaLight.maximumCount) area lights"); return }
         let outputFitsOIDN3 = max(view.drawableSize.width, view.drawableSize.height) <= CGFloat(OIDN3Reconstruction.maximumOutputSide)
-        activeOptions = activeOptions.resolved(supportsHQ: Self.supportsHQ(device: device),
-                                               supportsOIDN3: activeOptions.usesOIDN3 && outputFitsOIDN3 && Self.supportsOIDN3(device: device))
+        do {
+            let supportsOIDN3 = try activeOptions.usesOIDN3 && outputFitsOIDN3 && Self.supportsOIDN3(device: device) && loadOIDN3()
+            activeOptions = activeOptions.resolved(supportsHQ: Self.supportsHQ(device: device), supportsOIDN3: supportsOIDN3)
+        } catch { reportFailure("could not initialize OIDN 3: \(error)"); return }
         guard !activeOptions.usesRayTracing || (renderScene.renderSupportsRayTracing && (renderScene.rigidMeshRenderSurface?.instanceCount ?? 1) == 1) else {
             reportFailure("This scene representation supports Fast rendering only")
             return
@@ -2475,7 +2496,7 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
         do { try prepareOIDN3(options: activeOptions, input: metalFX) }
         catch { reportFailure("could not initialize OIDN 3: \(error)"); return }
         activeReconstruction = metalFX == nil ? .legacy : .metalFX
-        activeDenoiser = metalFX == nil || !activeOptions.rayTracingDenoising ? nil : activeOptions.denoiser
+        let frameDenoiser = metalFX == nil || !activeOptions.rayTracingDenoising ? nil : activeOptions.denoiser
 
         // Per-scene default framing. Applied only when the scene revision changes;
         // resets and size/param rebuilds keep the user's camera.
@@ -2919,7 +2940,7 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
                         result.reconstruction.y = 0; result.reconstruction.z = 0
                         return result
                     }
-                    try encodeGuides(oidn3.guidePass(), pipelines: oidn3Pipelines.guides, uniforms: uniforms(oidn3.outputSize), size: oidn3.outputSize)
+                    try encodeGuides(oidn3.guidePass(), pipelines: oidn3Pipelines.guides, uniforms: uniforms(oidn3.networkSize), size: oidn3.networkSize)
                     try encodeGuides(oidn3.materialPass(), pipelines: oidn3Pipelines.material, uniforms: uniforms(oidn3.materialSize), size: oidn3.materialSize)
                 }
             } catch { reportFailure("reconstruction geometry guides failed: \(error)"); return }
@@ -3392,6 +3413,7 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
         releasedByCompletion = true
         cmd.commit()
         lastSubmittedFrame = cmd
+        activeDenoiser = frameDenoiser
 
         // Solver-backed frames now own immutable snapshots. Conservative
         // third-party scenes may still require retirement of their live buffers.

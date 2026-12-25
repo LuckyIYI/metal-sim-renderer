@@ -7,7 +7,7 @@ import simd
 /// shaders and reading the weights takes a moment, so this waits for first use.
 struct OIDN3Program {
     let model: MSROIDN3Model
-    let divide, multiply: MTLComputePipelineState
+    let divide, enlarge, multiply: MTLComputePipelineState
 
     static func supports(device: MTLDevice) -> Bool {
         // Metal 4 also runs on older GPUs, but only this family multiplies
@@ -22,13 +22,16 @@ struct OIDN3Program {
         options.languageVersion = .version4_0
         options.mathMode = .safe
         let weights = try Data(contentsOf: Self.weights(in: Self.resourceDirectories))
-        model = try MSROIDN3Model(library: device.makeLibrary(source: oidn3ShaderSource, options: options), weights: weights)
+        do { model = try MSROIDN3Model(library: device.makeLibrary(source: oidn3ShaderSource, options: options), weights: weights) }
+        catch let error as NSError where error.domain == MSROIDN3ErrorDomain && error.code == MSROIDN3ErrorThreadgroupMemory {
+            throw OIDN3Reconstruction.Failure.threadgroupMemory
+        }
         let library = try device.makeLibrary(source: Self.albedoShaderSource, options: nil)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else { throw GPUSimRendererError.shaderFunction(name) }
             return try device.makeComputePipelineState(function: function)
         }
-        divide = try pipeline("divide_albedo"); multiply = try pipeline("multiply_albedo")
+        divide = try pipeline("divide_albedo"); enlarge = try pipeline("enlarge_lighting"); multiply = try pipeline("multiply_albedo")
     }
 
     /// Places where an app, a command line tool or a test keeps the package's
@@ -63,6 +66,10 @@ struct OIDN3Program {
     \(horizonFogShaderSource)
     struct Camera { float4x4 inverse; float4 eye; float2 jitter; };
     constant float SKY = 1e30;
+    // Lighting is stored divided by 16. Color over reflectance would otherwise
+    // leave the range of half floats on bright, dark-colored emitters. The
+    // network adapts to exposure. Only radiance below 0.001 loses precision.
+    constant float RANGE = 16;
     // Distance from the eye to the surface at texel p.
     inline float distanceAt(uint2 p, Depth depth, constant Camera& camera) {
         float z = depth.read(p);
@@ -77,7 +84,7 @@ struct OIDN3Program {
     }
     kernel void divide_albedo(Output lighting [[texture(0)]], Color color [[texture(1)]], Color material [[texture(2)]],
                               Depth depth [[texture(3)]], constant Camera& camera [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
-        lighting.write(float4(max(color.read(p).rgb, 0.0) / reflectance(material.read(p), distanceAt(p, depth, camera)), 1), p);
+        lighting.write(float4(max(color.read(p).rgb, 0.0) / (reflectance(material.read(p), distanceAt(p, depth, camera)) * RANGE), 1), p);
     }
 
     // The four material samples of an output pixel.
@@ -100,7 +107,7 @@ struct OIDN3Program {
                                 Depth depth [[texture(3)]], Color input [[texture(4)]], Depth inputDepth [[texture(5)]],
                                 constant Camera& camera [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
         Samples here(p, depth, camera);
-        float3 light = lighting.read(p).rgb;
+        float3 light = lighting.read(p).rgb * RANGE;
         float4 sides[4];
         for (uint k = 0; k < 4; ++k) sides[k] = 0;
         if (!here.oneSurface()) {
@@ -110,7 +117,7 @@ struct OIDN3Program {
                 if ((x == 0 && y == 0) || any(q < 0) || any(q >= size)) continue;
                 Samples there(uint2(q), depth, camera);
                 if (!there.oneSurface()) continue;
-                float4 value = float4(lighting.read(uint2(q)).rgb, 1) / float(x * x + y * y);
+                float4 value = float4(lighting.read(uint2(q)).rgb * RANGE, 1) / float(x * x + y * y);
                 for (uint k = 0; k < 4; ++k) {
                     float d = here.distance[k];
                     if (d <= there.far * 1.05 && there.near <= d * 1.05) sides[k] += value;
@@ -135,26 +142,68 @@ struct OIDN3Program {
             float3 own = sides[k].a > 0 ? sides[k].rgb / sides[k].a : light;
             sum += own * reflectance(material.read(2 * p + uint2(k & 1, k >> 1)), here.distance[k]);
         }
-        color.write(float4(sum * 0.25, 1), p);
+        color.write(float4(min(sum * 0.25, 65504.0), 1), p);
+    }
+
+    // Lighting from the size of the network to the output size. A pixel takes
+    // it from network pixels on its own surface: those whose tangent plane
+    // passes close to it, measured in network pixels. Where there is none, as
+    // on a wire between the network pixels, the closest pixel must do.
+    inline float3 worldAt(float2 uv, float z, constant Camera& camera) {
+        float4 world = camera.inverse * float4(uv.x * 2 - 1, 1 - uv.y * 2, z, 1);
+        return world.xyz / world.w;
+    }
+    kernel void enlarge_lighting(Output lighting [[texture(0)]], Color small [[texture(1)]], Color normal [[texture(2)]],
+                                 Depth smallDepth [[texture(3)]], Depth depth [[texture(4)]],
+                                 constant Camera& camera [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+        float2 size = float2(small.get_width(), small.get_height()), full = float2(depth.get_width(), depth.get_height());
+        uint2 nearest = 2 * p; float z = depth.read(nearest);
+        for (uint k = 1; k < 4; ++k) {
+            uint2 q = 2 * p + uint2(k & 1, k >> 1); float other = depth.read(q);
+            if (other < z) { z = other; nearest = q; }
+        }
+        float2 uv = (float2(nearest) + 0.5) / full;
+        float3 P = worldAt(uv, z, camera);
+        float pixel = length(worldAt(uv + float2(0, 1 / size.y), z, camera) - P);
+        float2 at = (float2(p) + 0.5) * 2 / full * size - 0.5, base = floor(at);
+        float4 smooth = 0, side = 0; float3 closest = 0; float gap = SKY; bool whole = true;
+        for (int y = -1; y <= 2; ++y) for (int x = -1; x <= 2; ++x) {
+            float2 q = base + float2(x, y), d = abs(q - at);
+            if (any(q < 0) || any(q >= size)) { whole = false; continue; }
+            uint2 t = uint2(q); float zq = smallDepth.read(t); float3 value = small.read(t).rgb;
+            bool same = z >= 1 ? zq >= 1 : false; float off = same ? 0 : 1e6;
+            if (z < 1 && zq < 1) {
+                float3 Q = worldAt((q + 0.5) / size, zq, camera);
+                off = abs(dot(normal.read(t).xyz, P - Q)) / pixel; same = off < 0.5 && length(P - Q) < 40 * pixel;
+            }
+            if (off + 0.1 * length(d) < gap) { gap = off + 0.1 * length(d); closest = value; }
+            if (!same) { whole = false; continue; }
+            float2 c = select(select(float2(0), ((-0.5 * d + 2.5) * d - 4) * d + 2, d < 2), (1.5 * d - 2.5) * d * d + 1, d < 1);
+            smooth += float4(value, 1) * c.x * c.y;
+            side += float4(value, 1) * exp(-2 * dot(d, d));
+        }
+        float3 result = whole ? max(smooth.rgb / smooth.a, 0.0) : side.a > 1e-3 ? side.rgb / side.a : closest;
+        lighting.write(float4(result, 1), p);
     }
     """
 }
 
 /// Denoises and enlarges HQ frames with OIDN 3. ``MetalFXReconstruction`` still
 /// owns the jitter, the guides at input size that the ray passes read, and the
-/// previous poses. This adds guides at output size, without jitter.
+/// previous poses. This adds guides at the size of the network and the material at
+/// twice the output size, without jitter.
 ///
 /// The network sees lighting only: color divided by surface color. The product
 /// with the surface color at output size restores texture detail, which never
 /// passes through the network.
 final class OIDN3Reconstruction {
-    enum Failure: Error { case unsupported, missingWeights, outputSize, allocation(String), encoder }
+    enum Failure: Error { case unsupported, missingWeights, threadgroupMemory, outputSize, allocation(String), encoder }
     /// Attachments of the reconstruction fragments; the material has its own pass.
     static let guideFormats: [MTLPixelFormat] = [.rgba16Float, .rgba16Float, .rgba16Float, .rgba16Float, .r16Float, .invalid, .r32Float]
     static let materialFormats: [MTLPixelFormat] = [.invalid, .invalid, .invalid, .invalid, .invalid, .rgba8Unorm, .invalid]
     /// Longest side of an output. The material pass doubles it, and textures end at 16384 pixels.
     static let maximumOutputSide = 8192
-    let inputSize, outputSize: SIMD2<Int>
+    let inputSize, outputSize, networkSize: SIMD2<Int>
     /// Size of the material pass: four samples per output pixel.
     var materialSize: SIMD2<Int> { outputSize &* 2 }
     let output: MTLTexture
@@ -163,12 +212,19 @@ final class OIDN3Reconstruction {
     private let frame = MSROIDN3Frame()
     private let guides: [MTLTexture?]
     private let guideDepth, material, materialDepth, noisyLighting, lighting: MTLTexture
+    /// Output of a network that is smaller than the output.
+    private let smallLighting: MTLTexture?
 
-    init(program: OIDN3Program, device: MTLDevice, inputSize: SIMD2<Int>, outputSize: SIMD2<Int>) throws {
-        self.program = program; self.inputSize = inputSize; self.outputSize = outputSize
+    static func networkSize(input: SIMD2<Int>, output: SIMD2<Int>, scale: Float) -> SIMD2<Int> {
+        func side(_ input: Int, _ output: Int) -> Int { min(output, max(input, Int((Float(output) * scale).rounded()))) }
+        return SIMD2(side(input.x, output.x), side(input.y, output.y))
+    }
+
+    init(program: OIDN3Program, device: MTLDevice, inputSize: SIMD2<Int>, outputSize: SIMD2<Int>, networkSize: SIMD2<Int>) throws {
+        self.program = program; self.inputSize = inputSize; self.outputSize = outputSize; self.networkSize = networkSize
         guard max(outputSize.x, outputSize.y) <= Self.maximumOutputSide else { throw Failure.outputSize }
         func area(_ size: SIMD2<Int>) -> MTLSize { MTLSize(width: size.x, height: size.y, depth: 1) }
-        network = try MSROIDN3Network(model: program.model, input: area(inputSize), output: area(outputSize))
+        network = try MSROIDN3Network(model: program.model, input: area(inputSize), output: area(networkSize))
         func texture(_ format: MTLPixelFormat, _ size: SIMD2<Int>, _ usage: MTLTextureUsage, _ label: String) throws -> MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: size.x, height: size.y, mipmapped: false)
             d.storageMode = .private; d.usage = usage
@@ -176,8 +232,8 @@ final class OIDN3Reconstruction {
             t.label = "OIDN 3 \(label)"; return t
         }
         guides = try zip(Self.guideFormats, ["motion", "normals", "diffuse albedo", "specular albedo", "roughness", "", "linear depth"])
-            .map { $0 == .invalid ? nil : try texture($0, outputSize, [.renderTarget, .shaderRead], $1) }
-        guideDepth = try texture(.depth32Float, outputSize, .renderTarget, "guide raster depth")
+            .map { $0 == .invalid ? nil : try texture($0, networkSize, [.renderTarget, .shaderRead], $1) }
+        guideDepth = try texture(.depth32Float, networkSize, networkSize == outputSize ? .renderTarget : [.renderTarget, .shaderRead], "guide raster depth")
         material = try texture(.rgba8Unorm, outputSize &* 2, [.renderTarget, .shaderRead], "albedo / metallic")
         materialDepth = try texture(.depth32Float, outputSize &* 2, [.renderTarget, .shaderRead], "material raster depth")
         noisyLighting = try texture(.rgba16Float, inputSize, [.shaderRead, .shaderWrite], "noisy lighting")
@@ -185,7 +241,8 @@ final class OIDN3Reconstruction {
         output = try texture(.rgba16Float, outputSize, [.shaderRead, .shaderWrite], "reconstructed HDR")
         frame.motion = guides[0]; frame.normal = guides[1]; frame.diffuseAlbedo = guides[2]; frame.specularAlbedo = guides[3]
         frame.roughness = guides[4]; frame.depth = guides[6]
-        frame.color = noisyLighting; frame.output = lighting
+        smallLighting = networkSize == outputSize ? nil : try texture(.rgba16Float, networkSize, [.shaderRead, .shaderWrite], "network lighting")
+        frame.color = noisyLighting; frame.output = smallLighting ?? lighting
     }
 
     func guidePass() -> MTLRenderPassDescriptor { Self.pass(guides, depth: guideDepth) }
@@ -225,6 +282,9 @@ final class OIDN3Reconstruction {
         // The renderer moves the image by +jitter input pixels.
         frame.jitter = input.jitter; frame.reset = input.reset
         guard network.encode(frame, commandBuffer: command) else { throw Failure.encoder }
+        if let smallLighting {
+            try compute(program.enlarge, [lighting, smallLighting, guides[1]!, guideDepth, materialDepth], inverse: inverseOutput, "OIDN 3 lighting to output size")
+        }
         try compute(program.multiply, [output, lighting, material, materialDepth, color, input.depth], inverse: inverseOutput, "OIDN 3 lighting to color")
     }
 }

@@ -109,7 +109,8 @@ final class OIDN3ReconstructionTests: XCTestCase {
         XCTAssertFalse(renderer.hasLoadedOIDN3)
         renderer.options.lightingMode = .qualityBeta
         _ = try headless.renderSynchronously()
-        let supported = GPUSimRenderer.supportsOIDN3(device: device)
+        let validated = ProcessInfo.processInfo.environment["MTL_SHADER_VALIDATION"] == "1"
+        let supported = GPUSimRenderer.supportsOIDN3(device: device) && !validated
         XCTAssertEqual(renderer.activeDenoiser, supported ? .oidn3 : .metalFX)
         XCTAssertEqual(renderer.hasLoadedOIDN3, supported)
     }
@@ -119,9 +120,9 @@ final class OIDN3ReconstructionTests: XCTestCase {
     func testMovingFrameMatchesLongAverage() throws {
         let device = try device(), scene = try scene(device), width = 320, height = 180
         let sum = try Sum(device, width * height)
-        for angularRadius: Float in [0, 0.05] {
+        for (angularRadius, network): (Float, Float) in [(0, 1), (0.05, 1), (0, 0.67), (0.05, 0.67)] {
             let headless = try makeHeadless(device, scene, .oidn3), renderer = headless.renderer
-            renderer.options.sunAngularRadius = angularRadius
+            renderer.options.sunAngularRadius = angularRadius; renderer.options.oidn3Scale = network
             _ = try headless.renderSynchronously(frames: 40) { try self.pose(renderer, scene, frame: $0) }
             XCTAssertEqual(renderer.activeDenoiser, .oidn3)
             try sum.add(XCTUnwrap(renderer.oidn3).output)
@@ -143,10 +144,11 @@ final class OIDN3ReconstructionTests: XCTestCase {
             func shown(_ c: SIMD3<Float>) -> SIMD3<Float> { simd_clamp(c, .zero, .one).squareRoot() }
             let error = zip(result, reference).reduce(Float(0)) { $0 + simd_length_squared(shown($1.0) - shown($1.1)) / 3 }
             let psnr = -10 * log10(error / Float(width * height))
-            print("OIDN 3, sun radius \(angularRadius): brightness \(brightness), PSNR \(psnr) dB")
+            print("OIDN 3, sun radius \(angularRadius), scale \(network): brightness \(brightness), PSNR \(psnr) dB")
             for channel in 0..<3 { XCTAssertEqual(brightness[channel], 1, accuracy: 0.01) }
             // About 35 dB. Reversed motion gives 34, no history 33 and reversed jitter 30.
-            XCTAssertGreaterThan(psnr, 34.5)
+            // The network at 0.67 of the output loses up to 1 dB in this small image.
+            XCTAssertGreaterThan(psnr, network == 1 ? 34.5 : 33.9)
         }
     }
 
@@ -154,14 +156,14 @@ final class OIDN3ReconstructionTests: XCTestCase {
     /// pixel may be much brighter than all reference pixels around it.
     func testEdgesAgainstSkyAndFogHaveNoBrightOutline() throws {
         let device = try device(), width = 320, height = 180, sum = try Sum(device, width * height)
-        for scale: Float in [1, 100] {
+        for (scale, network): (Float, Float) in [(1, 1), (100, 1), (1, 0.67), (100, 0.67)] {
             let scene = try GPUSimPoseScene(device: device, bodiesPerWorld: 1, primitives: [
                 .init(body: 0, shape: .box(size: SIMD3(0.6, 0.6, 1.6) * scale), localPosition: SIMD3(-0.6, 0, 0) * scale, color: SIMD3(0.05, 0.05, 0.06)),
                 .init(body: 0, shape: .torus(majorRadius: 0.5 * scale, minorRadius: 0.15 * scale), localPosition: SIMD3(0.7, 0, 0) * scale, color: SIMD3(0.1, 0.5, 0.2)),
             ])
             let headless = try makeHeadless(device, scene, .oidn3), renderer = headless.renderer
             renderer.sceneLengthScale = scale
-            renderer.options.showsGroundPlane = false
+            renderer.options.showsGroundPlane = false; renderer.options.oidn3Scale = network
             _ = try headless.renderSynchronously(frames: 20) {
                 let a = 0.02 * Float($0) - 1.8
                 renderer.setCamera(position: SIMD3(3 * cos(a), 3 * sin(a), 0.6) * scale, target: .zero, up: SIMD3(0, 0, 1))
@@ -181,7 +183,7 @@ final class OIDN3ReconstructionTests: XCTestCase {
                 for j in y - 2...y + 2 { for i in x - 2...x + 2 { limit = simd_max(limit, shown(reference[j * width + i])) } }
                 excess = max(excess, (shown(result[y * width + x]) - limit).max())
             } }
-            print("OIDN 3, edges at scale \(scale): \(excess) above the reference")
+            print("OIDN 3, edges at scale \(scale), network \(network): \(excess) above the reference")
             XCTAssertLessThan(excess, 0.1)
         }
     }
@@ -220,7 +222,7 @@ final class OIDN3ReconstructionTests: XCTestCase {
     func testUnusableSizesAndWeightsThrow() throws {
         let device = try device(), program = try OIDN3Program(device: device)
         for output in [SIMD2(32, 32), SIMD2(200, 64), SIMD2(64, 8194)] {
-            XCTAssertThrowsError(try OIDN3Reconstruction(program: program, device: device, inputSize: SIMD2(64, 64), outputSize: output))
+            XCTAssertThrowsError(try OIDN3Reconstruction(program: program, device: device, inputSize: SIMD2(64, 64), outputSize: output, networkSize: output))
         }
         XCTAssertNoThrow(try OIDN3Program.weights(in: OIDN3Program.resourceDirectories))
         XCTAssertThrowsError(try OIDN3Program.weights(in: [FileManager.default.temporaryDirectory]), "An app without the resource bundle must not crash")
@@ -301,8 +303,8 @@ final class OIDN3ReconstructionTests: XCTestCase {
         let device = try device(), scene = try scene(device)
         for (width, height) in [(301, 203), (65, 127), (32, 18)] {
             let headless = try makeHeadless(device, scene, .oidn3, width: width, height: height), renderer = headless.renderer
-            for scale: Float in [0.5, 0.67, 1] {
-                renderer.options.reconstructionScale = scale
+            for (scale, network): (Float, Float) in [(0.5, 1), (0.67, 1), (1, 1), (0.5, 0.5), (0.5, 0.67)] {
+                renderer.options.reconstructionScale = scale; renderer.options.oidn3Scale = network
                 let frame = try headless.renderSynchronously(frames: 3) { try self.pose(renderer, scene, frame: $0) }
                 XCTAssertEqual(renderer.oidn3?.outputSize, SIMD2(width, height))
                 let sum = try Sum(device, width * height)
@@ -310,6 +312,108 @@ final class OIDN3ReconstructionTests: XCTestCase {
                 XCTAssertTrue(sum.take(1).allSatisfy { ($0.x + $0.y + $0.z).isFinite && $0.min() >= 0 })
                 XCTAssertGreaterThan(frame.rgba(x: width / 2, y: height - 1).x, 40, "floor in front of the camera")
             }
+        }
+    }
+}
+
+extension OIDN3ReconstructionTests {
+    /// Color over reflectance must not leave the range of half floats.
+    func testDarkEmitterKeepsLinearRadiance() throws {
+        let device = try device(), sum = try Sum(device, 128 * 128)
+        for shade: Float in [1, 0] {
+            let scene = try GPUSimPoseScene(device: device, bodiesPerWorld: 1, primitives: [
+                .init(body: 0, shape: .box(size: SIMD3(8, 0.4, 8)), color: SIMD3(repeating: shade), emissive: SIMD3(repeating: 30000)),
+            ])
+            let headless = try makeHeadless(device, scene, .oidn3, width: 128, height: 128), renderer = headless.renderer
+            renderer.options.showsGroundPlane = false
+            renderer.options.sunIntensity = 0
+            renderer.options.displayExposure = -15
+            renderer.setCamera(position: SIMD3(0, -2, 0), target: .zero, up: SIMD3(0, 0, 1))
+            for (traced, network): (Float, Float) in [(1, 1), (0.5, 0.67)] {
+                renderer.options.reconstructionScale = traced; renderer.options.oidn3Scale = network
+                _ = try headless.renderSynchronously(frames: 8)
+                try sum.add(XCTUnwrap(renderer.oidn3).output)
+                XCTAssertEqual(sum.take(1)[64 * 128 + 64].x, 30000, accuracy: 600, "color \(shade), scale \(network)")
+            }
+        }
+    }
+
+    private final class FailingScene: GPUSimRenderableScene {
+        let scene: GPUSimPoseScene
+        var fails = false
+        init(_ scene: GPUSimPoseScene) { self.scene = scene }
+        var renderDevice: MTLDevice { scene.renderDevice }
+        var renderBodyCount: Int { scene.renderBodyCount }
+        var renderRigidInstanceCount: Int { scene.renderRigidInstanceCount }
+        var renderInstanceBufferOptions: MTLResourceOptions { scene.renderInstanceBufferOptions }
+        var rendererStateIsValid: Bool { true }
+        var renderCameraHint: GPUSimRenderCameraHint { scene.renderCameraHint }
+        var softRenderSurface: GPUSimSoftRenderSurface? { nil }
+        var skinnedRenderSurface: GPUSimSkinnedRenderSurface? { nil }
+        var rigidMeshRenderSurface: GPUSimRigidMeshRenderSurface? { scene.rigidMeshRenderSurface }
+        var convexDebugRenderSurface: GPUSimConvexDebugRenderSurface? { nil }
+        func encodeRenderInstances(_ commandBuffer: MTLCommandBuffer, instances: MTLBuffer,
+                                   colorMode: GPUSimRenderColorMode, appearanceOverrides: MTLBuffer?) throws {
+            if fails { throw NSError(domain: "test", code: 1) }
+            try scene.encodeRenderInstances(commandBuffer, instances: instances, colorMode: colorMode, appearanceOverrides: appearanceOverrides)
+        }
+    }
+
+    func testFailedFrameKeepsLastDenoiser() throws {
+        let device = try device(), failing = FailingScene(try scene(device))
+        let headless = try GPUSimHeadlessRenderer(device: device, scene: failing, width: 128, height: 128), renderer = headless.renderer
+        renderer.options = .qualityBeta
+        _ = try headless.renderSynchronously()
+        XCTAssertEqual(renderer.activeDenoiser, .metalFX)
+        failing.fails = true; renderer.options.denoiser = .oidn3
+        XCTAssertThrowsError(try headless.renderSynchronously())
+        XCTAssertEqual(renderer.activeDenoiser, .metalFX, "The failed frame never reached OIDN 3")
+    }
+
+    /// Shader validation raises the threadgroup memory of a kernel beyond the limit. Run with MTL_SHADER_VALIDATION=1.
+    func testTooLittleThreadgroupMemoryUsesMetalFX() throws {
+        guard ProcessInfo.processInfo.environment["MTL_SHADER_VALIDATION"] == "1" else { throw XCTSkip("Needs MTL_SHADER_VALIDATION=1") }
+        let device = try device(), scene = try scene(device)
+        XCTAssertThrowsError(try OIDN3Program(device: device))
+        let headless = try makeHeadless(device, scene, .oidn3)
+        try pose(headless.renderer, scene, frame: 0)
+        _ = try headless.renderSynchronously(frames: 2)
+        XCTAssertEqual(headless.renderer.activeDenoiser, .metalFX)
+        XCTAssertFalse(headless.renderer.hasLoadedOIDN3)
+    }
+
+    /// A wire that falls between the pixels of a smaller network must not turn black.
+    func testWireThinnerThanNetworkPixelsStaysLit() throws {
+        let device = try device(), width = 320, height = 180, sum = try Sum(device, width * height)
+        let scene = try GPUSimPoseScene(device: device, bodiesPerWorld: 1, primitives: [
+            .init(body: 0, shape: .box(size: SIMD3(0.012, 0.012, 6)), color: SIMD3(repeating: 0.9)),
+        ])
+        var darkest: [Float] = []
+        for network: Float in [1, 0.5] {
+            let headless = try makeHeadless(device, scene, .oidn3), renderer = headless.renderer
+            renderer.options.showsGroundPlane = false; renderer.options.oidn3Scale = network
+            // Slightly tilted, so the wire crosses the pixel columns.
+            _ = try headless.renderSynchronously(frames: 8) { _ in
+                renderer.setCamera(position: SIMD3(0, -3, 0), target: .zero, up: normalize(SIMD3(0.03, 0, 1)))
+            }
+            try sum.add(XCTUnwrap(renderer.oidn3).output)
+            darkest.append(sum.take(1).map { $0.max() }.min()!)
+        }
+        print("OIDN 3, thin wire: darkest pixel \(darkest[0]) at full, \(darkest[1]) at half size")
+        XCTAssertGreaterThan(darkest[1], darkest[0] * 0.8)
+    }
+
+    func testNetworkSize() {
+        func size(_ scale: Float, input: SIMD2<Int> = SIMD2(640, 360)) -> SIMD2<Int> {
+            OIDN3Reconstruction.networkSize(input: input, output: SIMD2(1280, 720), scale: scale)
+        }
+        XCTAssertEqual(size(1), SIMD2(1280, 720))
+        XCTAssertEqual(size(0.75), SIMD2(960, 540))
+        XCTAssertEqual(size(0.5, input: SIMD2(858, 482)), SIMD2(858, 482), "never below the traced size")
+        for (scale, expected): (Float, Float) in [(0.1, 0.5), (2, 1), (.nan, 1), (0.7, 0.7)] {
+            var options = GPUSimRenderOptions.qualityBeta; options.oidn3Scale = scale; options.denoiser = .oidn3
+            XCTAssertEqual(options.resolved(supportsHQ: true, supportsOIDN3: true).oidn3Scale, expected)
+            XCTAssertEqual(options.resolved(supportsHQ: true, supportsOIDN3: false).oidn3Scale, 1, "MetalFX ignores it")
         }
     }
 }

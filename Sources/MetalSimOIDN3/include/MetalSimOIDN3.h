@@ -6,6 +6,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+extern NSErrorDomain const MSROIDN3ErrorDomain;
+/// A kernel needs more threadgroup memory than the device has.
+static const NSInteger MSROIDN3ErrorThreadgroupMemory = 2;
+
 /// Pipelines and weights. Independent of the image size.
 @interface MSROIDN3Model : NSObject
 - (nullable instancetype)initWithLibrary:(id<MTLLibrary>)library weights:(NSData *)tza error:(NSError **)error;

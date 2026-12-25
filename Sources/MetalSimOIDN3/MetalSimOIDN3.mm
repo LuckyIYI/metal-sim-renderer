@@ -5,10 +5,12 @@
 #include <string>
 #include <vector>
 
+NSErrorDomain const MSROIDN3ErrorDomain = @"MetalSimOIDN3";
+
 namespace {
 
 NSError *failure(NSString *reason) {
-  return [NSError errorWithDomain:@"MetalSimOIDN3" code:1 userInfo:@{NSLocalizedDescriptionKey : reason}];
+  return [NSError errorWithDomain:MSROIDN3ErrorDomain code:1 userInfo:@{NSLocalizedDescriptionKey : reason}];
 }
 
 // ---- weights file ----
@@ -152,6 +154,11 @@ int rowStride(int width) { return (width + 31) / 32 * 32 + 2; }
     if (!p) return nil;
     if (p.threadExecutionWidth != 32) {
       *error = failure(@"unexpected SIMD width");
+      return nil;
+    }
+    if (p.staticThreadgroupMemoryLength > _device.maxThreadgroupMemoryLength) { // a dispatch would stop the process
+      *error = [NSError errorWithDomain:MSROIDN3ErrorDomain code:MSROIDN3ErrorThreadgroupMemory
+                               userInfo:@{NSLocalizedDescriptionKey : @"not enough threadgroup memory"}];
       return nil;
     }
     _pipelines[name] = p;
