@@ -20,12 +20,24 @@ public enum GPUSimLightingMode: Sendable, Equatable {
 
 public enum GPUSimReconstruction: Sendable, Equatable {
     case legacy
-    /// Neural denoising and upscaling for HQ.
+    /// Neural denoising and upscaling for HQ. The value does not depend on
+    /// ``GPUSimRenderOptions/denoiser``; ``GPUSimRenderer/activeDenoiser`` names
+    /// the program that ran.
     case metalFX
 }
 
+/// Program that denoises and enlarges HQ frames.
+public enum GPUSimDenoiser: Sendable, Equatable {
+    case metalFX
+    /// Temporal model of Open Image Denoise 3, run by the package itself. Closer
+    /// to the converged image than MetalFX, and several times as expensive.
+    /// Resolves to MetalFX where ``GPUSimRenderer/supportsOIDN3(device:)`` is false
+    /// and for outputs with more than 8192 pixels on a side.
+    case oidn3
+}
+
 public struct GPUSimRenderOptions: Sendable, Equatable {
-    /// Linear internal resolution for MetalFX, clamped to 0.5...1.
+    /// Linear internal resolution for the HQ denoiser, clamped to 0.5...1.
     public var reconstructionScale: Float
     public var reconstruction: GPUSimReconstruction { usesRayTracing ? .metalFX : .legacy }
     /// Indirect diffuse sky/ground irradiance exposure in stops, clamped to
@@ -46,6 +58,13 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     /// unfiltered HDR lighting at native resolution with the same ray budgets.
     /// This diagnostic output retains surface-aware visibility reconstruction.
     public var rayTracingDenoising: Bool = true
+    /// Denoiser used by HQ. A change restarts the temporal history, and the first
+    /// frame with OIDN 3 blocks while it loads its shaders and weights.
+    public var denoiser: GPUSimDenoiser = .metalFX
+    /// Resolution at which OIDN 3 runs, relative to the output and clamped to
+    /// 0.5...1, but never below the traced resolution. Its cost follows the
+    /// number of pixels. Surface color always has the full resolution.
+    public var oidn3Scale: Float = 1
     /// Up to eight finite emitters. Excess entries fail validation rather than disappearing.
     public var areaLights: [GPUSimAreaLight] = []
     /// Directional-light radiance multiplier. Zero allows environment-only lighting.
@@ -80,7 +99,7 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     public static var lightweight: Self { Self() }
 
     /// Ray-traced directional shadows, glossy reflections and a bounded diffuse
-    /// bounce, reconstructed by MetalFX. World rays supply diffuse occlusion;
+    /// bounce, reconstructed by ``denoiser``. World rays supply diffuse occlusion;
     /// HQ does not run GTAO, contact shadows, SSR, or display-space FXAA.
     public static var qualityBeta: Self { Self(lightingMode: .qualityBeta) }
     /// Disable the built-in checker ground when the host authors its own floor.
@@ -105,6 +124,7 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     var linearHistoryOptions: Self {
         var result = self
         result.displayExposure = 0
+        result.oidn3Scale = 1 // a network of another size starts without history anyway
         result.minimumFrameDuration = nil
         result.showConvexCollisionGeometry = false
         result.convexCollisionWireframe = false
@@ -125,13 +145,14 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     }
 
     var usesRayTracing: Bool { lightingMode == .qualityBeta }
+    var usesOIDN3: Bool { usesRayTracing && rayTracingDenoising && denoiser == .oidn3 }
     var usesDiffuseGI: Bool { usesRayTracing }
     var usesHDR: Bool { screenSpaceReflections || usesRayTracing || reconstruction == .metalFX }
     var usesSingleSampleRaster: Bool {
         fastSampleCount == 1 && edgeAntialiasing && !usesHDR && !showConvexCollisionGeometry
     }
 
-    func resolved(supportsHQ: Bool) -> Self {
+    func resolved(supportsHQ: Bool, supportsOIDN3: Bool = false) -> Self {
         var result = self
         result.environmentIntensity = environmentIntensity.isFinite ? max(0, min(100, environmentIntensity)) : 1
         result.environmentRotation = environmentRotation.isFinite ? environmentRotation.truncatingRemainder(dividingBy: 2 * .pi) : 0
@@ -149,6 +170,8 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
             result.sunDirection = normalize(SIMD3<Float>(0.4, 0.25, -0.85))
         }
         if usesRayTracing && !supportsHQ { result.lightingMode = .lightweight }
+        if !supportsOIDN3 { result.denoiser = .metalFX }
+        result.oidn3Scale = result.usesOIDN3 && oidn3Scale.isFinite ? max(0.5, min(1, oidn3Scale)) : 1
         if result.usesRayTracing {
             result.ambientOcclusion = false
             result.contactShadows = false
@@ -581,6 +604,14 @@ public extension GPUSimRendererSource {
 // GTAO-style ambient occlusion from a depth/normal prepass, directional
 // shadow mapping, horizon-only fog, and analytic instanced geometry.
 
+/// Shared with the OIDN 3 shaders.
+let horizonFogShaderSource = """
+inline float horizonFog(float d) {
+    // fog ONLY near the horizon: nothing below 90m, full by 420m
+    return smoothstep(90.0, 420.0, d);
+}
+"""
+
 let renderShaderSource = makeRenderShaderSource()
 
 func makeRenderShaderSource(motionGuides: Bool = false, programs: [GPUSimMaterialProgram] = [], argumentBuffers: Bool = true, displayProgram: GPUSimDisplayProgram? = nil) -> String {
@@ -631,7 +662,7 @@ struct Uniforms {
     float4 rayScene; // x: analytic built-in ground enabled, y: ambient exposure (stops), z: sun intensity multiplier, w: sun angular radius
     float4 rayBudget; // shadow, reflection, diffuse (0 adaptive), transmission interfaces (0 absent)
     float4 diffuse; // x: world diffuse lighting enabled; y: ray pass writes specular distance; z: vertices per diffuse path; w: indirect sample clamp (0 off)
-    float4 reconstruction; // x: MetalFX, yz: normalized projection jitter, w: sample index
+    float4 reconstruction; // x: 1 with MetalFX, 2 with OIDN 3; yz: normalized projection jitter, w: sample index
     float4 areaSettings; // count, samples per emitter, reserved
     uint4 instancing; // x: rigid mesh body stride between environment instances
     float4 environmentSettings; // intensity multiplier, rotation, hide background, reserved
@@ -677,10 +708,7 @@ struct VOut {
 
 inline float3 srgbToLin(float3 c) { return c * c * (0.7 + 0.3 * c); } // fast approx
 
-inline float horizonFog(float d) {
-    // fog ONLY near the horizon: nothing below 90m, full by 420m
-    return smoothstep(90.0, 420.0, d);
-}
+\(horizonFogShaderSource)
 
 inline float3 acesTonemap(float3 x) {
     const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
@@ -1562,9 +1590,18 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
     private var rayWorld: RayTracingScene?
     public private(set) var activeReconstruction: GPUSimReconstruction = .legacy
     public private(set) var activeLightingMode: GPUSimLightingMode = .lightweight
+    /// Denoiser of the last drawn frame. Nil in Fast and with
+    /// ``GPUSimRenderOptions/rayTracingDenoising`` off.
+    public private(set) var activeDenoiser: GPUSimDenoiser?
     private var metalFX: MetalFXReconstruction?
+    private var oidn3Program: OIDN3Program?
+    private var oidn3ExceedsMemory = false
+    private(set) var oidn3: OIDN3Reconstruction?
+    private var oidn3Pipelines: (guides: [ObjectIdentifier: MTLRenderPipelineState], material: [ObjectIdentifier: MTLRenderPipelineState])?
+    var hasLoadedOIDN3: Bool { oidn3Program != nil || oidn3 != nil || oidn3Pipelines != nil }
     private var temporalPipelines: [ObjectIdentifier: MTLRenderPipelineState] = [:]
     private var guidePipelines: [ObjectIdentifier: MTLRenderPipelineState] = [:]
+    private var guideDescriptors: [ObjectIdentifier: MTLRenderPipelineDescriptor] = [:]
     private var hdrPipelines: [ObjectIdentifier: MTLRenderPipelineState] = [:]
     private var fastPipelines: [ObjectIdentifier: MTLRenderPipelineState] = [:]
     private var backDepthPipelines: [ObjectIdentifier: MTLRenderPipelineState] = [:]
@@ -1777,6 +1814,7 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
                 d.fragmentFunction = lib.makeFunction(name: f == "floor_prepass_fragment" ? "floor_reconstruction_fragment" : (f == "soft_prepass_fragment" ? "soft_reconstruction_fragment" : "reconstruction_fragment"))
                 for (i, format) in MetalFXReconstruction.guideFormats.enumerated() { d.colorAttachments[i].pixelFormat = format }
                 guidePipelines[ObjectIdentifier(result)] = try device.makeRenderPipelineState(descriptor: d)
+                guideDescriptors[ObjectIdentifier(result)] = d
             }
             return result
         }
@@ -2288,6 +2326,47 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
         device.supportsRaytracing && MetalFXReconstruction.supports(device: device, denoising: true)
     }
 
+    /// True on an M5-class GPU (Apple family 10 with Metal 4) under macOS 26 or
+    /// iOS 26 that also supports HQ. Elsewhere HQ uses MetalFX. Under Metal's
+    /// shader validation HQ uses MetalFX even so; see ``activeDenoiser``.
+    public static func supportsOIDN3(device: MTLDevice) -> Bool {
+        supportsHQ(device: device) && OIDN3Program.supports(device: device)
+    }
+
+    /// Loads what the first OIDN 3 frame needs and follows size changes. The
+    /// working memory goes when another denoiser takes over.
+    private func prepareOIDN3(options: GPUSimRenderOptions, input: MetalFXReconstruction?) throws {
+        guard options.usesOIDN3, let input else { oidn3 = nil; return }
+        if oidn3Pipelines == nil {
+            func pipelines(_ formats: [MTLPixelFormat]) throws -> [ObjectIdentifier: MTLRenderPipelineState] {
+                var result: [ObjectIdentifier: MTLRenderPipelineState] = [:]
+                for source in [boxPre!, spherePre!, torusPre!, capsulePre!, floorPreP!, softPre!, skinPre!, rigidMeshPre!] {
+                    let d = guideDescriptors[ObjectIdentifier(source)]!.copy() as! MTLRenderPipelineDescriptor
+                    for (i, format) in formats.enumerated() { d.colorAttachments[i].pixelFormat = format }
+                    result[ObjectIdentifier(source)] = try device.makeRenderPipelineState(descriptor: d)
+                }
+                return result
+            }
+            oidn3Pipelines = (try pipelines(OIDN3Reconstruction.guideFormats), try pipelines(OIDN3Reconstruction.materialFormats))
+        }
+        let networkSize = OIDN3Reconstruction.networkSize(input: input.size, output: input.outputSize, scale: options.oidn3Scale)
+        if oidn3?.inputSize != input.size || oidn3?.outputSize != input.outputSize || oidn3?.networkSize != networkSize {
+            oidn3 = nil // frees the old memory first
+            oidn3 = try OIDN3Reconstruction(program: oidn3Program!, device: device, inputSize: input.size,
+                                            outputSize: input.outputSize, networkSize: networkSize)
+        }
+    }
+
+    /// Shaders and weights. False if the kernels need more threadgroup memory
+    /// than the GPU has, as they do under Metal's shader validation.
+    private func loadOIDN3() throws -> Bool {
+        if oidn3Program == nil, !oidn3ExceedsMemory {
+            do { oidn3Program = try OIDN3Program(device: device) }
+            catch OIDN3Reconstruction.Failure.threadgroupMemory { oidn3ExceedsMemory = true }
+        }
+        return !oidn3ExceedsMemory
+    }
+
     nonisolated static func reconstructionVertexName(for prepassVertex: String) -> String {
         // Fast's cloth prepass excludes back/rim layers and material data.
         // HQ guides must describe the same surface and motion as main shading.
@@ -2325,7 +2404,11 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
         var activeOptions = (source?.rendererOptions ?? options).diagnosticOptions(enabled: nativeNormalDiagnosticEnabled)
         do { try activeOptions.validateLighting() }
         catch { reportFailure("Scene exceeds the supported limit of \(GPUSimAreaLight.maximumCount) area lights"); return }
-        activeOptions = activeOptions.resolved(supportsHQ: Self.supportsHQ(device: device))
+        let outputFitsOIDN3 = max(view.drawableSize.width, view.drawableSize.height) <= CGFloat(OIDN3Reconstruction.maximumOutputSide)
+        do {
+            let supportsOIDN3 = try activeOptions.usesOIDN3 && outputFitsOIDN3 && Self.supportsOIDN3(device: device) && loadOIDN3()
+            activeOptions = activeOptions.resolved(supportsHQ: Self.supportsHQ(device: device), supportsOIDN3: supportsOIDN3)
+        } catch { reportFailure("could not initialize OIDN 3: \(error)"); return }
         guard !activeOptions.usesRayTracing || (renderScene.renderSupportsRayTracing && (renderScene.rigidMeshRenderSurface?.instanceCount ?? 1) == 1) else {
             reportFailure("This scene representation supports Fast rendering only")
             return
@@ -2410,7 +2493,10 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
             reportFailure("could not initialize HQ MetalFX reconstruction: \(error)")
             return
         }
+        do { try prepareOIDN3(options: activeOptions, input: metalFX) }
+        catch { reportFailure("could not initialize OIDN 3: \(error)"); return }
         activeReconstruction = metalFX == nil ? .legacy : .metalFX
+        let frameDenoiser = metalFX == nil || !activeOptions.rayTracingDenoising ? nil : activeOptions.denoiser
 
         // Per-scene default framing. Applied only when the scene revision changes;
         // resets and size/param rebuilds keep the user's camera.
@@ -2641,7 +2727,7 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
             let records=bytes.bindMemory(to: AreaLightRecord.self)
             for (i, light) in activeOptions.areaLights.enumerated() { records[i]=light.record }
         }
-        if let metalFX { U.reconstruction = SIMD4(1, metalFX.jitter.x / renderSize.x, metalFX.jitter.y / renderSize.y, Float(frameIdx % 4096)) }
+        if let metalFX { U.reconstruction = SIMD4(activeOptions.usesOIDN3 ? 2 : 1, metalFX.jitter.x / renderSize.x, metalFX.jitter.y / renderSize.y, Float(frameIdx % 4096)) }
         func bindAppearance(
             _ encoder: MTLRenderCommandEncoder,
             enabled: Bool = true
@@ -2766,80 +2852,98 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
                     previous["auxiliary"] = try metalFX.previous(batch.buffer, key: "auxiliary", command: cmd,
                         byteCount: batch.opaqueCount * MemoryLayout<GPUSimRenderInstance>.stride)
                 }
-                guard let enc = cmd.makeRenderCommandEncoder(descriptor: metalFX.guidePass()) else { throw MetalFXReconstruction.Failure.encoder }
-                lightingBindings.bind(enc)
-                enc.setFragmentTexture(displayTransform?.texture, index: 8)
-                enc.label = "Reconstruction motion and material guides"
-                enc.setViewport(screenViewport)
-                enc.setDepthStencilState(depthState)
-                enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                enc.setFragmentBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                var guide = metalFX.guideUniforms
-                enc.setFragmentBytes(&guide, length: MemoryLayout<MetalFXReconstruction.GuideUniforms>.stride, index: 2)
-                func guidePipeline(_ pipeline: MTLRenderPipelineState) -> MTLRenderPipelineState { guidePipelines[ObjectIdentifier(pipeline)]! }
-                if activeOptions.showsGroundPlane {
-                    enc.setRenderPipelineState(guidePipeline(floorPreP))
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: floorVertexCount)
-                }
-                if rigidCount > 0 {
-                    for (p, verts) in [(boxPre!, 36), (spherePre!, SPHV),
-                                       (torusPre!, TORV), (capsulePre!, CAPV)] {
-                        enc.setRenderPipelineState(guidePipeline(p))
-                        enc.setVertexBuffer(instances, offset: 0, index: 0)
-                        enc.setVertexBuffer(previous["instances"], offset: 0, index: 6)
-                        enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                        drawRigid(enc, vertices: verts)
-                    }
-                }
-                if let surf = renderScene.softRenderSurface {
-                    enc.setVertexBuffer(previous["softPosition"], offset: 0, index: 6)
-                    enc.setVertexBuffer(previous["softNormal"], offset: 0, index: 7)
-                    enc.setRenderPipelineState(guidePipeline(softPre))
-                    enc.setVertexBuffer(surf.triangles, offset: 0, index: 0)
+                func encodeGuides(_ pass: MTLRenderPassDescriptor, pipelines: [ObjectIdentifier: MTLRenderPipelineState],
+                                  uniforms: Uniforms, size: SIMD2<Int>) throws {
+                    var U = uniforms
+                    guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { throw MetalFXReconstruction.Failure.encoder }
+                    lightingBindings.bind(enc)
+                    enc.setFragmentTexture(displayTransform?.texture, index: 8)
+                    enc.label = "Reconstruction motion and material guides"
+                    enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(size.x), height: Double(size.y), znear: 0, zfar: 1))
+                    enc.setDepthStencilState(depthState)
                     enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    enc.setVertexBuffer(surf.positions, offset: 0, index: 2)
-                    enc.setVertexBuffer(surf.normals, offset: 0, index: 3)
-                    bindAppearance(enc)
                     enc.setFragmentBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0,
-                                       vertexCount: surf.triangleCount * 3)
-                }
-                if let skin = renderScene.skinnedRenderSurface {
-                    enc.setVertexBuffer(previous["skin"], offset: 0, index: 6)
-                    enc.setRenderPipelineState(guidePipeline(skinPre))
-                    enc.setVertexBuffer(skin.triangles, offset: 0, index: 0)
-                    enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    enc.setVertexBuffer(skin.vertices, offset: 0, index: 2)
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0,
-                                       vertexCount: skin.triangleCount * 3)
-                }
-                if let mesh = renderScene.rigidMeshRenderSurface {
-                    enc.setVertexBuffer(previous["meshPosition"], offset: 0, index: 6)
-                    enc.setVertexBuffer(previous["meshRotation"], offset: 0, index: 7)
-                    enc.setRenderPipelineState(guidePipeline(rigidMeshPre))
-                    enc.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
-                    enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    enc.setVertexBuffer(mesh.positions, offset: 0, index: 2)
-                    enc.setVertexBuffer(mesh.rotations, offset: 0, index: 3)
-                    bindAppearance(enc)
-                    enc.drawIndexedPrimitives(
-                        type: .triangle, indexCount: mesh.indexCount,
-                        indexType: .uint32, indexBuffer: mesh.indices,
-                        indexBufferOffset: 0, instanceCount: mesh.instanceCount)
-                }
-                if let auxiliaryBatch, auxiliaryBatch.opaqueCount > 0 {
-                    setOpaqueAuxiliaryDepth(on: enc)
-                    enc.setVertexBuffer(previous["auxiliary"], offset: 0, index: 6)
-                    for (p, vertices) in [(boxPre!, 36), (spherePre!, SPHV), (torusPre!, TORV), (capsulePre!, CAPV)] {
-                        enc.setRenderPipelineState(guidePipeline(p))
-                        enc.setVertexBuffer(auxiliaryBatch.buffer, offset: 0, index: 0)
-                        enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
-                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices,
-                                           instanceCount: auxiliaryBatch.opaqueCount)
+                    var guide = metalFX.guideUniforms
+                    guide.size = SIMD4(Float(size.x), Float(size.y), 0, 0)
+                    enc.setFragmentBytes(&guide, length: MemoryLayout<MetalFXReconstruction.GuideUniforms>.stride, index: 2)
+                    func guidePipeline(_ pipeline: MTLRenderPipelineState) -> MTLRenderPipelineState { pipelines[ObjectIdentifier(pipeline)]! }
+                    if activeOptions.showsGroundPlane {
+                        enc.setRenderPipelineState(guidePipeline(floorPreP))
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: floorVertexCount)
                     }
+                    if rigidCount > 0 {
+                        for (p, verts) in [(boxPre!, 36), (spherePre!, SPHV),
+                                           (torusPre!, TORV), (capsulePre!, CAPV)] {
+                            enc.setRenderPipelineState(guidePipeline(p))
+                            enc.setVertexBuffer(instances, offset: 0, index: 0)
+                            enc.setVertexBuffer(previous["instances"], offset: 0, index: 6)
+                            enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
+                            drawRigid(enc, vertices: verts)
+                        }
+                    }
+                    if let surf = renderScene.softRenderSurface {
+                        enc.setVertexBuffer(previous["softPosition"], offset: 0, index: 6)
+                        enc.setVertexBuffer(previous["softNormal"], offset: 0, index: 7)
+                        enc.setRenderPipelineState(guidePipeline(softPre))
+                        enc.setVertexBuffer(surf.triangles, offset: 0, index: 0)
+                        enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
+                        enc.setVertexBuffer(surf.positions, offset: 0, index: 2)
+                        enc.setVertexBuffer(surf.normals, offset: 0, index: 3)
+                        bindAppearance(enc)
+                        enc.setFragmentBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0,
+                                           vertexCount: surf.triangleCount * 3)
+                    }
+                    if let skin = renderScene.skinnedRenderSurface {
+                        enc.setVertexBuffer(previous["skin"], offset: 0, index: 6)
+                        enc.setRenderPipelineState(guidePipeline(skinPre))
+                        enc.setVertexBuffer(skin.triangles, offset: 0, index: 0)
+                        enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
+                        enc.setVertexBuffer(skin.vertices, offset: 0, index: 2)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0,
+                                           vertexCount: skin.triangleCount * 3)
+                    }
+                    if let mesh = renderScene.rigidMeshRenderSurface {
+                        enc.setVertexBuffer(previous["meshPosition"], offset: 0, index: 6)
+                        enc.setVertexBuffer(previous["meshRotation"], offset: 0, index: 7)
+                        enc.setRenderPipelineState(guidePipeline(rigidMeshPre))
+                        enc.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
+                        enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
+                        enc.setVertexBuffer(mesh.positions, offset: 0, index: 2)
+                        enc.setVertexBuffer(mesh.rotations, offset: 0, index: 3)
+                        bindAppearance(enc)
+                        enc.drawIndexedPrimitives(
+                            type: .triangle, indexCount: mesh.indexCount,
+                            indexType: .uint32, indexBuffer: mesh.indices,
+                            indexBufferOffset: 0, instanceCount: mesh.instanceCount)
+                    }
+                    if let auxiliaryBatch, auxiliaryBatch.opaqueCount > 0 {
+                        setOpaqueAuxiliaryDepth(on: enc)
+                        enc.setVertexBuffer(previous["auxiliary"], offset: 0, index: 6)
+                        for (p, vertices) in [(boxPre!, 36), (spherePre!, SPHV), (torusPre!, TORV), (capsulePre!, CAPV)] {
+                            enc.setRenderPipelineState(guidePipeline(p))
+                            enc.setVertexBuffer(auxiliaryBatch.buffer, offset: 0, index: 0)
+                            enc.setVertexBytes(&U, length: MemoryLayout<Uniforms>.stride, index: 1)
+                            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices,
+                                               instanceCount: auxiliaryBatch.opaqueCount)
+                        }
+                    }
+                    enc.endEncoding()
                 }
-                enc.endEncoding()
-            } catch { reportFailure("MetalFX geometry guides failed: \(error)"); return }
+                try encodeGuides(metalFX.guidePass(), pipelines: guidePipelines, uniforms: U, size: targetSize)
+                if let oidn3, let oidn3Pipelines {
+                    // Same camera as the displayed image: no jitter.
+                    func uniforms(_ size: SIMD2<Int>) -> Uniforms {
+                        var result = U
+                        result.viewProj = unjitteredVP; result.invViewProj = unjitteredVP.inverse
+                        result.screen = SIMD4(Float(size.x), Float(size.y), pxPerUnit * Float(size.y) / renderSize.y, sceneLengthScale)
+                        result.reconstruction.y = 0; result.reconstruction.z = 0
+                        return result
+                    }
+                    try encodeGuides(oidn3.guidePass(), pipelines: oidn3Pipelines.guides, uniforms: uniforms(oidn3.networkSize), size: oidn3.networkSize)
+                    try encodeGuides(oidn3.materialPass(), pipelines: oidn3Pipelines.material, uniforms: uniforms(oidn3.materialSize), size: oidn3.materialSize)
+                }
+            } catch { reportFailure("reconstruction geometry guides failed: \(error)"); return }
         }
 
         // Geometry is shared by every enabled screen-space effect.
@@ -3152,8 +3256,12 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
                         instances: instances, auxiliary: auxiliaryBatch?.buffer, appearances: appearanceOverrides, reflections: true, specularHitDistance: metalFX?.specularHitDistance)
                     try screenSpace.encodeReflectionFilter(command: cmd, uniforms: Uh)
                 }
-                if let metalFX { try metalFX.finishFrame(command: cmd, color: screenSpace.sceneColor!, reconstruct: activeOptions.rayTracingDenoising) }
-                let reconstructed = metalFX.map { activeOptions.rayTracingDenoising ? $0.output : screenSpace.sceneColor! }
+                if let metalFX, let oidn3 {
+                    try oidn3.encode(command: cmd, color: screenSpace.sceneColor!, input: metalFX,
+                                     inverseInput: vp.inverse, inverseOutput: unjitteredVP.inverse, eye: U.eye)
+                }
+                if let metalFX { try metalFX.finishFrame(command: cmd, color: screenSpace.sceneColor!, reconstruct: activeOptions.rayTracingDenoising && oidn3 == nil) }
+                let reconstructed = oidn3?.output ?? metalFX.map { activeOptions.rayTracingDenoising ? $0.output : screenSpace.sceneColor! }
                 enc = try screenSpace.beginComposite(command: cmd, destination: displayPass, uniforms: U, reconstructed: reconstructed)
                 // The translucent auxiliary pipelines below use pbr_fragment,
                 // which reads the material argument buffer; the fresh encoder
@@ -3305,6 +3413,7 @@ public final class GPUSimRenderer: NSObject, MTKViewDelegate {
         releasedByCompletion = true
         cmd.commit()
         lastSubmittedFrame = cmd
+        activeDenoiser = frameDenoiser
 
         // Solver-backed frames now own immutable snapshots. Conservative
         // third-party scenes may still require retirement of their live buffers.
