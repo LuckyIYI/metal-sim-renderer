@@ -9,8 +9,15 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "MetalSimOIDN3",
+            path: "Sources/MetalSimOIDN3",
+            linkerSettings: [.linkedFramework("Metal")]
+        ),
+        .target(
             name: "MetalSimRenderer",
-            path: "Sources/MetalSimRenderer"
+            dependencies: ["MetalSimOIDN3"],
+            path: "Sources/MetalSimRenderer",
+            resources: [.copy("OIDN3Weights")]
         ),
         .executableTarget(
             name: "material-preview",
@@ -20,9 +27,10 @@ let package = Package(
         ),
         .testTarget(
             name: "MetalSimRendererTests",
-            dependencies: ["MetalSimRenderer"],
+            dependencies: ["MetalSimRenderer", "MetalSimOIDN3"],
             path: "Tests/MetalSimRendererTests"
         ),
     ],
-    swiftLanguageVersions: [.v5]
+    swiftLanguageVersions: [.v5],
+    cxxLanguageStandard: .cxx17
 )

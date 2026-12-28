@@ -183,6 +183,11 @@
     renderer.options = environmentCount > 1 || args.contains("--fast") ? .lightweight : .qualityBeta
     renderer.options.showsGroundPlane = false
     renderer.options.rayTracingDenoising = !args.contains("--no-denoise")
+    switch value("--denoiser") {
+    case nil, "metalfx": break
+    case "oidn3": renderer.options.denoiser = .oidn3
+    case let name?: fatalError("--denoiser \(name): expected metalfx or oidn3")
+    }
     switch value("--quality") {
     case "high": renderer.options.rayTracingQuality = .high
     case "balanced": renderer.options.rayTracingQuality = .balanced
@@ -224,7 +229,7 @@
       gpuMilliseconds += renderer.lastFrameGPUMilliseconds
     }
     let elapsed = Date().timeIntervalSince(start)
-    print("Lighting mode: \(renderer.activeLightingMode); mean GPU time: \(String(format: "%.3f", gpuMilliseconds / Double(frames))) ms")
+    print("Lighting mode: \(renderer.activeLightingMode); denoiser: \(renderer.activeDenoiser.map { "\($0)" } ?? "none"); mean GPU time: \(String(format: "%.3f", gpuMilliseconds / Double(frames))) ms")
     let output = URL(fileURLWithPath: value("--output") ?? "/tmp/material-preview.png")
     try frame!.writePNG(to: output)
     print(

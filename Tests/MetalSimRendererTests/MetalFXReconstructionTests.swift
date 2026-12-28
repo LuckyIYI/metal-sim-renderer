@@ -183,6 +183,77 @@ final class MetalFXReconstructionTests: XCTestCase {
         XCTAssertTrue(fx.reset)
     }
 
+    /// MetalFX takes the motion of the nearest surface around a pixel. With the
+    /// depth direction reversed it takes the background's, and moving edges smear.
+    func testMovingEdgeFollowsTheNearSurface() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct V { float4 position [[position]]; };
+        struct Guides { float2 motion [[color(0)]]; float4 normal [[color(1)]]; float4 diffuse [[color(2)]]; float4 specular [[color(3)]];
+                        float roughness [[color(4)]]; float4 material [[color(5)]]; float depth [[depth(any)]]; };
+        vertex V corner(uint i [[vertex_id]]) { return {float4(float2(i==1 ? 3 : -1, i==2 ? 3 : -1), 0, 1)}; }
+        // A bright near square moves right by 3 pixels per frame over a dark, far background.
+        inline bool near(float2 p, float x) { return all(p >= float2(x,24)) && all(p < float2(x+40,72)); }
+        fragment Guides guides(V in [[stage_in]], constant float3& s [[buffer(0)]]) {
+            bool f = near(in.position.xy-s.yz, s.x);
+            return {f ? float2(-3,0) : float2(0), float4(0,0,1,0.8), float4(float3(f ? 0.8 : 0.1),1), float4(float3(0.04),1), 0.8, float4(0), f ? 0.3 : 0.9};
+        }
+        fragment float4 radiance(V in [[stage_in]], constant float3& s [[buffer(0)]]) {
+            return float4(float3(near(in.position.xy-s.yz, s.x) ? 0.8 : 0.1), 1);
+        }
+        """
+        let library = try device.makeLibrary(source: source, options: nil), queue = try XCTUnwrap(device.makeCommandQueue())
+        func pipeline(_ fragment: String, _ formats: [MTLPixelFormat], depth: MTLPixelFormat = .invalid) throws -> MTLRenderPipelineState {
+            let d = MTLRenderPipelineDescriptor()
+            d.vertexFunction = library.makeFunction(name: "corner"); d.fragmentFunction = library.makeFunction(name: fragment)
+            for (i, format) in formats.enumerated() { d.colorAttachments[i].pixelFormat = format }
+            d.depthAttachmentPixelFormat = depth
+            return try device.makeRenderPipelineState(descriptor: d)
+        }
+        let guides = try pipeline("guides", MetalFXReconstruction.guideFormats, depth: .depth32Float)
+        let radiance = try pipeline("radiance", [.rgba16Float])
+        let write = MTLDepthStencilDescriptor(); write.depthCompareFunction = .always; write.isDepthWriteEnabled = true
+        let writeDepth = try XCTUnwrap(device.makeDepthStencilState(descriptor: write))
+        var tested = false
+        for denoising in [false, true] where MetalFXReconstruction.supports(device: device, denoising: denoising) {
+            tested = true
+            let fx = try MetalFXReconstruction(device: device, size: SIMD2(160,96), denoising: denoising)
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 160, height: 96, mipmapped: false)
+            descriptor.usage = [.shaderRead, .renderTarget]; descriptor.storageMode = .private
+            let color = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+            let frames = 24
+            for frame in 0..<frames {
+                let command = try XCTUnwrap(queue.makeCommandBuffer())
+                _ = fx.beginFrame(camera: matrix_identity_float4x4, options: .qualityBeta, invalidate: frame == 0)
+                var state = SIMD3(Float(8 + 3 * frame), fx.jitter.x, fx.jitter.y)
+                let colorPass = MTLRenderPassDescriptor()
+                colorPass.colorAttachments[0].texture = color; colorPass.colorAttachments[0].storeAction = .store
+                for (pass, pipeline) in [(fx.guidePass(), guides), (colorPass, radiance)] {
+                    let e = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
+                    e.setRenderPipelineState(pipeline)
+                    if pass !== colorPass { e.setDepthStencilState(writeDepth) }
+                    e.setFragmentBytes(&state, length: MemoryLayout<SIMD3<Float>>.stride, index: 0)
+                    e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3); e.endEncoding()
+                }
+                try fx.finishFrame(command: command, color: color)
+                command.commit(); command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed, "\(String(describing: command.error))")
+            }
+            let result = try read(fx.output, device: device), left = 8 + 3 * (frames - 1)
+            // Mean error in the 8 pixels on each side of the leading edge: at most
+            // 0.010 with the right depth direction, at least 0.025 with the wrong one.
+            var error: Float = 0
+            for y in 32..<64 { for x in left+32..<left+48 {
+                error += abs(Float(result[(y*160+x)*4]) - (x < left+40 ? 0.8 : 0.1)) / (32*16)
+            } }
+            print("MetalFX moving edge, denoising \(denoising): mean error \(error)")
+            XCTAssertLessThan(error, 0.016)
+        }
+        guard tested else { throw XCTSkip("MetalFX unavailable") }
+    }
+
     func testRigidMotionGuidesIncludeObjectAndCameraMotionWithoutJitter() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let source = makeRenderShaderSource(motionGuides: true)

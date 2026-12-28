@@ -608,6 +608,10 @@ fragment float4 direct_visibility_fragment(FSOut in [[stage_in]], constant Unifo
     texture2d<float> normal [[texture(3)]]) {
     return filterVisibility<false, true>(in, U, contact, contact, depth, normal);
 }
+// OIDN 3 wants the noise as traced, without the 5x5 tent.
+fragment float4 raw_visibility_fragment(FSOut in [[stage_in]], texture2d<float> contact [[texture(1)]]) {
+    return float4(1, contact.read(uint2(in.position.xy)).r, 0, 1);
+}
 inline float3 reflectionModulation(float3 P, float4 nr, float4 material, constant Uniforms& U) {
     float NdV = saturate(dot(screenVector(nr.xyz, U), normalize(-P)));
     float3 F0 = mix(float3(0.04), material.rgb, material.a);

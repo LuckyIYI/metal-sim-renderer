@@ -12,6 +12,8 @@ final class ScreenSpacePipeline {
     var lightingBindings: GPUSimLightingBindings?
     var displayTransform: GPUSimDisplayTransform?
     private let aoPipeline, aoDepthPipeline, aoSpatialPipeline, visibilityPipeline, directVisibilityPipeline: MTLRenderPipelineState
+    private var rawVisibilityPipeline: MTLRenderPipelineState?
+    private let library: MTLLibrary
     private let contactPipeline, reflectionPipeline, reflectionFilterPipeline, compositePipeline: MTLRenderPipelineState
     private let reconstructionDisplayPipeline, reconstructionSingleDisplayPipeline: MTLRenderPipelineState
     private let reconstructedDepth: MTLDepthStencilState
@@ -38,6 +40,7 @@ final class ScreenSpacePipeline {
 
     init(device: MTLDevice, library: MTLLibrary, materials: GPUSimMaterialLibrary? = nil) throws {
         self.device = device
+        self.library = library
         self.materials = try materials ?? GPUSimMaterialLibrary(device: device)
         func function(_ name: String) throws -> MTLFunction {
             guard let result = library.makeFunction(name: name) else { throw Failure.shaderFunction(name) }
@@ -129,6 +132,14 @@ final class ScreenSpacePipeline {
             diffuse = nil; diffuseRaw = nil; areaDirect = nil
             aoIsWhite = false
             visibilityIsWhite = false
+        }
+        if options.usesOIDN3, rawVisibilityPipeline == nil {
+            let d = MTLRenderPipelineDescriptor()
+            d.label = "raw_visibility_fragment"
+            d.vertexFunction = library.makeFunction(name: "fs_vertex")
+            d.fragmentFunction = library.makeFunction(name: "raw_visibility_fragment")
+            d.colorAttachments[0].pixelFormat = .rg8Unorm
+            rawVisibilityPipeline = try device.makeRenderPipelineState(descriptor: d)
         }
         if options.contactShadows || options.usesRayTracing, directVisibilityRaw == nil {
             directVisibilityRaw = try texture(.r8Unorm, width: halfSize.x, height: halfSize.y, label: "Direct visibility")
@@ -253,7 +264,7 @@ final class ScreenSpacePipeline {
             try pass(contactPipeline, command: command, output: directVisibilityRaw!, inputs: [depth!, normal!], uniforms: uniforms)
         }
         if options.ambientOcclusion || options.contactShadows || options.usesRayTracing {
-            try pass(options.ambientOcclusion ? visibilityPipeline : directVisibilityPipeline,
+            try pass(options.usesOIDN3 ? rawVisibilityPipeline! : options.ambientOcclusion ? visibilityPipeline : directVisibilityPipeline,
                 command: command, output: visibility!,
                 inputs: [options.ambientOcclusion ? aoSpatial! : white, directVisibilityRaw ?? white, depth!, normal!], uniforms: uniforms)
         } else if !visibilityIsWhite {

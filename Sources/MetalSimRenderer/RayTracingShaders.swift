@@ -143,12 +143,18 @@ kernel void rt_shadows(instance_acceleration_structure scene [[buffer(0)]], cons
         else {
             float3 tangent=normalize(cross(abs(L.z)<0.99 ? float3(0,0,1) : float3(0,1,0),L));
             float3 bitangent=cross(L,tangent);
-            float angle=screenNoise(pixel)*2*M_PI_F;
+            float angle=screenNoise(pixel)*2*M_PI_F, radius=0.5;
+            if (U.reconstruction.x>1) {
+                // OIDN 3 averages over frames instead of the 5x5 tent, so the
+                // noise must change with each frame and cover the whole disk.
+                uint2 seed=uint2(uint(U.reconstruction.w)*103u,uint(U.reconstruction.w)*71u);
+                angle=screenNoise(pixel+seed)*2*M_PI_F; radius=screenNoise(pixel+seed+uint2(4099u,7919u));
+            }
             visibility=0;
             uint shadowSamples=uint(max(U.rayBudget.x,1.0));
             for (uint i=0;i<shadowSamples;++i) {
                 float a=float(i)*2.39996323+angle;
-                float2 disk=sqrt((float(i)+0.5)/float(shadowSamples))*float2(cos(a),sin(a));
+                float2 disk=sqrt((float(i)+radius)/float(shadowSamples))*float2(cos(a),sin(a));
                 ray r; r.origin=P+normalize(N)*bias;
                 r.direction=normalize(L+tan(U.rayScene.w)*(tangent*disk.x+bitangent*disk.y));
                 r.min_distance=bias*0.25; r.max_distance=1000;
