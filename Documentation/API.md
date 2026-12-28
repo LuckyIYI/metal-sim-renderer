@@ -31,14 +31,14 @@ Main-actor bound Metal renderer. Retain the instance (`MTKView.delegate` is weak
 
 HQ traces a few rays per pixel, usually at a reduced resolution, and a neural denoiser turns the noisy frame into the displayed one. `renderer.options.denoiser` selects it:
 
-| | `.metalFX` (default) | `.oidn3` | `.oidn3`, `oidn3Scale = 1` |
+| | `.metalFX` (default) | `.oidn3` | `.oidn3`, `oidn3Scale = 0.5` |
 |---|---|---|---|
-| What it is | Apple's denoising upscaler | temporal model of Open Image Denoise 3 (alpha), run by this package on the GPU | the same network at the full output size |
+| What it is | Apple's denoising upscaler | temporal model of Open Image Denoise 3 (alpha), run by this package on the GPU | the same network on a quarter of the pixels |
 | Needs | macOS 26 / iOS 26 and a supported GPU | the same, and an M5-class GPU (Metal 4, Apple family 10) | the same |
-| Whole frame, 1280x720 | 3-5 ms | 5-6 ms | 12-13 ms |
-| Whole frame, 1920x1080 | 7 ms | 9-10 ms | 27 ms |
-| Whole frame, 2560x1440 | 11 ms | 17-18 ms | 48 ms |
-| Extra GPU memory at these sizes | - | 0.10 / 0.22 / 0.39 GB | 0.25 / 0.54 / 0.96 GB |
+| Whole frame, 1280x720 | 3-5 ms | 12-13 ms | 5-6 ms |
+| Whole frame, 1920x1080 | 7 ms | 27 ms | 9-10 ms |
+| Whole frame, 2560x1440 | 11 ms | 48 ms | 17-18 ms |
+| Extra GPU memory at these sizes | - | 0.25 / 0.54 / 0.96 GB | 0.10 / 0.22 / 0.39 GB |
 
 Times are medians of the GPU time of all passes, denoiser included, on a 10-core M5 for a small scene with a soft sun, at `reconstructionScale = 0.5` and `.realtime` quality.
 
@@ -49,7 +49,7 @@ renderer.options.denoiser = .oidn3   // resolves to .metalFX where it is not sup
 
 - `GPUSimRenderer.supportsOIDN3(device:)` tells whether the GPU and system can run it; `renderer.activeDenoiser` tells what the last submitted frame used (nil in Fast and with `rayTracingDenoising = false`).
 - OIDN 3 is tuned and tested on a 10-core M5 under macOS 26 only. It has not been run on iOS.
-- The cost follows the output size, not the internal one. `renderer.options.oidn3Scale` (0.5 to 1, default 0.5) sets the size of the image the network works on; surface color and texture always keep the full resolution. The network never runs below the traced size, so `reconstructionScale` (default 0.67) is its lower limit; set that to 0.5 as well for the fastest result. In a test scene at 640x360, 0.5 lost 0.6-2.3 dB against 1 and stayed 5-8 dB ahead of MetalFX. At 0.5, faint halos show around thin objects.
+- The cost follows the output size, not the internal one. `renderer.options.oidn3Scale` (0.5 to 1, default 1) runs the network on a smaller image. That is much faster but visibly worse at edges and in fine lighting; surface color and texture keep the full resolution. The network never runs below the traced size, so `reconstructionScale` (default 0.67) is its lower limit; set that to 0.5 as well for the fastest result. In a test scene at 640x360, 0.5 lost 0.6-2.3 dB against 1 and stayed 5-8 dB ahead of MetalFX. That average hides most of the visible difference. At 0.5, halos show around thin objects.
 - MetalFX's own memory stays allocated.
 - Outputs with more than 8192 pixels on a side use MetalFX.
 - The first frame with OIDN 3 compiles its shaders and loads its weights. This blocks the main thread, for a few seconds the first time on a machine and for a fraction of a second later, so switch at a suitable moment. Nothing is loaded unless it is selected.

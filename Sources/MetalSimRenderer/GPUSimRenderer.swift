@@ -63,9 +63,9 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     public var denoiser: GPUSimDenoiser = .metalFX
     /// Resolution at which OIDN 3 runs, relative to the output and clamped to
     /// 0.5...1, but never below the traced resolution. Its cost follows the
-    /// number of pixels. Surface color always has the full resolution. The
-    /// default is the fastest; 1 gives the best image.
-    public var oidn3Scale: Float = 0.5
+    /// number of pixels. Surface color always has the full resolution.
+    /// Less than 1 is faster but visibly worse at edges and in fine lighting.
+    public var oidn3Scale: Float = 1
     /// Up to eight finite emitters. Excess entries fail validation rather than disappearing.
     public var areaLights: [GPUSimAreaLight] = []
     /// Directional-light radiance multiplier. Zero allows environment-only lighting.
@@ -125,7 +125,7 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     var linearHistoryOptions: Self {
         var result = self
         result.displayExposure = 0
-        result.oidn3Scale = 0.5 // a network of another size starts without history anyway
+        result.oidn3Scale = 1 // a network of another size starts without history anyway
         result.minimumFrameDuration = nil
         result.showConvexCollisionGeometry = false
         result.convexCollisionWireframe = false
@@ -172,7 +172,7 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
         }
         if usesRayTracing && !supportsHQ { result.lightingMode = .lightweight }
         if !supportsOIDN3 { result.denoiser = .metalFX }
-        result.oidn3Scale = result.usesOIDN3 && oidn3Scale.isFinite ? max(0.5, min(1, oidn3Scale)) : 0.5
+        result.oidn3Scale = result.usesOIDN3 && oidn3Scale.isFinite ? max(0.5, min(1, oidn3Scale)) : 1
         if result.usesRayTracing {
             result.ambientOcclusion = false
             result.contactShadows = false
