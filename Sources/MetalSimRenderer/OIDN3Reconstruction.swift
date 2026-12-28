@@ -70,13 +70,20 @@ struct OIDN3Program {
     // leave the range of half floats on bright, dark-colored emitters. The
     // network adapts to exposure. Only radiance below 0.001 loses precision.
     constant float RANGE = 16;
-    // Distance from the eye to the surface at texel p.
-    inline float distanceAt(uint2 p, Depth depth, constant Camera& camera) {
-        float z = depth.read(p);
-        if (z >= 1) return SKY;
-        float2 uv = (float2(p) + 0.5) / float2(depth.get_width(), depth.get_height());
-        float4 world = camera.inverse * float4(uv.x * 2 - 1, 1 - uv.y * 2, z, 1);
-        return length(world.xyz / world.w - camera.eye.xyz);
+    // The surface at image position uv has the clip depth w and lies at eye + w * ray(uv).
+    inline float2 clip(float2 uv) { return float2(uv.x * 2 - 1, 1 - uv.y * 2); }
+    inline float3 ray(float2 uv, constant Camera& camera) {
+        constant float4x4& m = camera.inverse; float2 c = clip(uv);
+        float4 h = m[0] * c.x + m[1] * c.y + m[2] + m[3];
+        return h.xyz - camera.eye.xyz * h.w;
+    }
+    template <class T> inline T clipDepth(float2 uv, T z, constant Camera& camera) {
+        constant float4x4& m = camera.inverse; float2 c = clip(uv);
+        return 1 / (m[0].w * c.x + m[1].w * c.y + m[2].w * z + m[3].w);
+    }
+    // Distance from the eye to a surface with the raster depth z.
+    inline float distanceAt(float2 uv, float z, constant Camera& camera) {
+        return z >= 1 ? SKY : length(ray(uv, camera)) * clipDepth(uv, z, camera);
     }
     inline float3 reflectance(float4 material, float distance) {
         if (distance >= SKY) return 1;
@@ -84,14 +91,18 @@ struct OIDN3Program {
     }
     kernel void divide_albedo(Output lighting [[texture(0)]], Color color [[texture(1)]], Color material [[texture(2)]],
                               Depth depth [[texture(3)]], constant Camera& camera [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
-        lighting.write(float4(max(color.read(p).rgb, 0.0) / (reflectance(material.read(p), distanceAt(p, depth, camera)) * RANGE), 1), p);
+        float distance = distanceAt((float2(p) + 0.5) / float2(depth.get_width(), depth.get_height()), depth.read(p), camera);
+        lighting.write(float4(max(color.read(p).rgb, 0.0) / (reflectance(material.read(p), distance) * RANGE), 1), p);
     }
 
     // The four material samples of an output pixel.
     struct Samples {
         float4 distance; float near, far;
         Samples(uint2 p, Depth depth, constant Camera& camera) {
-            for (uint k = 0; k < 4; ++k) distance[k] = distanceAt(2 * p + uint2(k & 1, k >> 1), depth, camera);
+            float2 full = float2(depth.get_width(), depth.get_height());
+            for (uint k = 0; k < 4; ++k) {
+                uint2 q = 2 * p + uint2(k & 1, k >> 1); distance[k] = distanceAt((float2(q) + 0.5) / full, depth.read(q), camera);
+            }
             near = min(min(distance.x, distance.y), min(distance.z, distance.w));
             far = max(max(distance.x, distance.y), max(distance.z, distance.w));
         }
@@ -149,12 +160,8 @@ struct OIDN3Program {
     // it from network pixels on its own surface: those whose tangent plane
     // passes close to it, measured in network pixels. Where there is none, as
     // on a wire between the network pixels, the closest pixel must do.
-    inline float3 worldAt(float2 uv, float z, constant Camera& camera) {
-        float4 world = camera.inverse * float4(uv.x * 2 - 1, 1 - uv.y * 2, z, 1);
-        return world.xyz / world.w;
-    }
-    kernel void enlarge_lighting(Output lighting [[texture(0)]], Color small [[texture(1)]], Color normal [[texture(2)]],
-                                 Depth smallDepth [[texture(3)]], Depth depth [[texture(4)]],
+    kernel void enlarge_lighting(Output lighting [[texture(0)]], texture2d<float> small [[texture(1)]], texture2d<float> normal [[texture(2)]],
+                                 depth2d<float> smallDepth [[texture(3)]], Depth depth [[texture(4)]],
                                  constant Camera& camera [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
         float2 size = float2(small.get_width(), small.get_height()), full = float2(depth.get_width(), depth.get_height());
         uint2 nearest = 2 * p; float z = depth.read(nearest);
@@ -163,9 +170,41 @@ struct OIDN3Program {
             if (other < z) { z = other; nearest = q; }
         }
         float2 uv = (float2(nearest) + 0.5) / full;
-        float3 P = worldAt(uv, z, camera);
-        float pixel = length(worldAt(uv + float2(0, 1 / size.y), z, camera) - P);
+        float w = clipDepth(uv, z, camera);
+        float3 P = ray(uv, camera) * w; // from the eye
+        float3 corner = ray(0.5 / size, camera), right = ray(float2(1.5, 0.5) / size, camera) - corner, down = ray(float2(0.5, 1.5) / size, camera) - corner;
+        float pixel = length(down) * w;
         float2 at = (float2(p) + 0.5) * 2 / full * size - 0.5, base = floor(at);
+        // Mostly all 16 pixels lie on one plane close together, or are sky. Then bicubic
+        // interpolation takes nine samples.
+        if (all(base >= 1) && all(base + 2 < size)) {
+            constexpr sampler nearestSampler(coord::normalized, filter::nearest), linearSampler(coord::normalized, filter::linear);
+            bool flat = true;
+            for (int k = 0; k < 4 && flat; ++k) {
+                float2 q = base + float2(k & 1, k >> 1) * 2 - 1, middle = (q + 1) / size; // its upper left pixel
+                float4 zs = smallDepth.gather(nearestSampler, middle); // lower left, lower right, upper right, upper left
+                if (z >= 1) { flat = all(zs >= 1); continue; }
+                if (any(zs >= 1)) { flat = false; continue; }
+                // The same test as below, for four pixels.
+                float4 there = clipDepth(middle, zs, camera), i = float4(0, 1, 1, 0) + q.x, j = float4(1, 1, 0, 0) + q.y;
+                float4 toX = P.x - (corner.x + right.x * i + down.x * j) * there, toY = P.y - (corner.y + right.y * i + down.y * j) * there,
+                    toZ = P.z - (corner.z + right.z * i + down.z * j) * there;
+                float4 off = normal.gather(nearestSampler, middle, int2(0), component::x) * toX + normal.gather(nearestSampler, middle, int2(0), component::y) * toY
+                    + normal.gather(nearestSampler, middle, int2(0), component::z) * toZ;
+                flat = all(abs(off) < 0.5 * pixel) && all(toX * toX + toY * toY + toZ * toZ < 1600 * pixel * pixel);
+            }
+            if (flat) {
+                float2 t = at - base;
+                float2 w0 = ((-0.5 * t + 1) * t - 0.5) * t, w1 = (1.5 * t - 2.5) * t * t + 1, w3 = (0.5 * t - 0.5) * t * t, w2 = 1 - w0 - w1 - w3;
+                float2 middle = w1 + w2; // two pixels, so one bilinear sample
+                float3 wx = float3(w0.x, middle.x, w3.x), wy = float3(w0.y, middle.y, w3.y);
+                float3 x = (base.x + float3(-1, w2.x / middle.x, 2) + 0.5) / size.x, y = (base.y + float3(-1, w2.y / middle.y, 2) + 0.5) / size.y;
+                float3 sum = 0;
+                for (int k = 0; k < 9; ++k) sum += small.sample(linearSampler, float2(x[k % 3], y[k / 3])).rgb * (wx[k % 3] * wy[k / 3]);
+                lighting.write(float4(max(sum, 0.0), 1), p);
+                return;
+            }
+        }
         float4 smooth = 0, side = 0; float3 closest = 0; float gap = SKY; bool whole = true;
         for (int y = -1; y <= 2; ++y) for (int x = -1; x <= 2; ++x) {
             float2 q = base + float2(x, y), d = abs(q - at);
@@ -173,8 +212,8 @@ struct OIDN3Program {
             uint2 t = uint2(q); float zq = smallDepth.read(t); float3 value = small.read(t).rgb;
             bool same = z >= 1 ? zq >= 1 : false; float off = same ? 0 : 1e6;
             if (z < 1 && zq < 1) {
-                float3 Q = worldAt((q + 0.5) / size, zq, camera);
-                off = abs(dot(normal.read(t).xyz, P - Q)) / pixel; same = off < 0.5 && length(P - Q) < 40 * pixel;
+                float3 between = P - (corner + right * q.x + down * q.y) * clipDepth((q + 0.5) / size, zq, camera);
+                off = abs(dot(normal.read(t).xyz, between)) / pixel; same = off < 0.5 && length_squared(between) < 1600 * pixel * pixel;
             }
             if (off + 0.1 * length(d) < gap) { gap = off + 0.1 * length(d); closest = value; }
             if (!same) { whole = false; continue; }

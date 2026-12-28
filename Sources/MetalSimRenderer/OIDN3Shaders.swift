@@ -275,6 +275,9 @@ kernel void embed(Tex color [[texture(0)]], Tex albedo [[texture(1)]], Tex norma
       float4 C = 0, H = 0;                         // history: colour, hidden state
       if (f.valid) {
         const float2 past = float2(p) + float2(g.xy), fl = floor(past); const int2 b = int2(fl);
+        if (all(past == fl)) {                     // at rest: the weights would pick this pixel alone
+          if (all(b >= 0) && all(b < out)) { C = float4(oldc[b.y * f.w + b.x]); H = float4(oldh[b.y * f.w + b.x]); }
+        } else {
         const float4 wx = catmull(past.x - fl.x), wy = catmull(past.y - fl.y);
         float4 lc = MAXH, hc = -MAXH, lh = MAXH, hh = -MAXH;
         for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
@@ -284,6 +287,7 @@ kernel void embed(Tex color [[texture(0)]], Tex albedo [[texture(1)]], Tex norma
           if ((x == 1 || x == 2) && (y == 1 || y == 2)) { lc = min(lc, c4); hc = max(hc, c4); lh = min(lh, h4); hh = max(hh, h4); }
         }
         C = clamp(C, lc, hc); H = clamp(H, lh, hh);
+        }
       }
       const int at = (p.y * f.w + p.x) * 2; warped[at] = half4(C); warped[at + 1] = half4(H);
       const float3 wc = pu(C.rgb * expo[0]);

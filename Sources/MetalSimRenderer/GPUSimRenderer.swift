@@ -64,6 +64,7 @@ public struct GPUSimRenderOptions: Sendable, Equatable {
     /// Resolution at which OIDN 3 runs, relative to the output and clamped to
     /// 0.5...1, but never below the traced resolution. Its cost follows the
     /// number of pixels. Surface color always has the full resolution.
+    /// Less than 1 is faster but visibly worse at edges and in fine lighting.
     public var oidn3Scale: Float = 1
     /// Up to eight finite emitters. Excess entries fail validation rather than disappearing.
     public var areaLights: [GPUSimAreaLight] = []
