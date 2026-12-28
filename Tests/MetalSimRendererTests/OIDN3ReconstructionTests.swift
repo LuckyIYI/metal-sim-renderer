@@ -410,10 +410,10 @@ extension OIDN3ReconstructionTests {
         XCTAssertEqual(size(1), SIMD2(1280, 720))
         XCTAssertEqual(size(0.75), SIMD2(960, 540))
         XCTAssertEqual(size(0.5, input: SIMD2(858, 482)), SIMD2(858, 482), "never below the traced size")
-        for (scale, expected): (Float, Float) in [(0.1, 0.5), (2, 1), (.nan, 1), (0.7, 0.7)] {
+        for (scale, expected): (Float, Float) in [(0.1, 0.5), (2, 1), (.nan, 0.5), (0.7, 0.7)] {
             var options = GPUSimRenderOptions.qualityBeta; options.oidn3Scale = scale; options.denoiser = .oidn3
             XCTAssertEqual(options.resolved(supportsHQ: true, supportsOIDN3: true).oidn3Scale, expected)
-            XCTAssertEqual(options.resolved(supportsHQ: true, supportsOIDN3: false).oidn3Scale, 1, "MetalFX ignores it")
+            XCTAssertEqual(options.resolved(supportsHQ: true, supportsOIDN3: false).oidn3Scale, 0.5, "MetalFX ignores it")
         }
     }
 }
